@@ -41,7 +41,7 @@ Before you install, you should know what Chrome is going to say. It will warn th
 - It attaches to a tab only after you press Share this tab. Installing it shares nothing, and neither does connecting it.
 - Chrome shows a "started debugging this browser" bar the whole time anything is shared. No extension can hide that bar, and pressing Cancel on it stops sharing.
 - It refuses the parts of the DevTools Protocol that reach past the tab, such as reading every cookie in the browser, listing or opening other tabs, uploading files from your disk, or reading another site's storage.
-- "Keep the agent on this site" is on by default. If the tab leaves that site, sharing stops.
+- Sharing is kept to the tab's own site by default. If the tab leaves that site, sharing stops.
 - The agent can't open your Tallylamp dashboard, which is where its requests get approved.
 - If your server is unreachable for a minute, every shared tab is handed back.
 
