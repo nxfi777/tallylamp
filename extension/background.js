@@ -576,6 +576,8 @@ async function group(tabId) {
   try {
     const { windowId } = await chrome.tabs.get(tabId);
     const [existing] = await chrome.tabGroups.query({ title: GROUP_TITLE, windowId });
+    // Sharing can end while this waits, and grouping the tab after that would mark it shared.
+    if (!shared.has(tabId)) return;
     const groupId = await chrome.tabs.group(existing ? { tabIds: tabId, groupId: existing.id } : { tabIds: tabId, createProperties: { windowId } });
     if (!existing) await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: "orange" });
   } catch {
@@ -588,8 +590,9 @@ async function group(tabId) {
  * does. Only a drag counts. Chrome files a tab that a page opens (a target=_blank link,
  * window.open, even with noopener) straight into its opener's group and reports it through
  * onCreated alone, never as a groupId change, so a shared page can't use the group to hand the
- * agent a new tab on another site (checked on Chrome for Testing 1243). A drag that can't become
- * a share is put back out of the group, so the group never shows a tab as shared when it isn't.
+ * agent a new tab on another site (checked on Chrome for Testing 1243). leaveGroup moves those
+ * tabs back out, and a drag that can't become a share is put back out too, so the group never
+ * shows a tab as shared when it isn't.
  */
 const joining = new Set();
 async function joinedGroup(tabId, groupId) {
@@ -613,6 +616,37 @@ async function joinedGroup(tabId, groupId) {
     }
   } finally {
     joining.delete(tabId);
+  }
+}
+
+/**
+ * The group marks what the agent can use, so a tab that is created in it without being shared,
+ * such as one a shared page opens, is moved back out. Dragging it back in shares it. The tab is
+ * read again rather than trusted from the event, and whether it is shared is checked last: a share
+ * that lands after the ungroup groups the tab again.
+ */
+async function leaveGroup(tabId) {
+  if (!chrome.tabGroups || !chrome.tabs.ungroup) return;
+  await ready;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || tab.groupId < 0) return;
+  const group = await chrome.tabGroups.get(tab.groupId).catch(() => null);
+  if (group?.title !== GROUP_TITLE || shared.has(tabId) || joining.has(tabId)) return;
+  await chrome.tabs.ungroup(tabId).catch(() => {});
+}
+
+/**
+ * A Reload, an update or a browser restart ends every share, but Chrome keeps the group. Called
+ * while starting up, so it must never throw: everything else waits for that to finish.
+ */
+async function tidyGroups() {
+  if (!chrome.tabGroups || !chrome.tabs.ungroup) return;
+  try {
+    const groups = await chrome.tabGroups.query({ title: GROUP_TITLE });
+    const tabs = (await Promise.all(groups.map((g) => chrome.tabs.query({ groupId: g.id })))).flat();
+    await Promise.all(tabs.filter((t) => !shared.has(t.id) && !joining.has(t.id)).map((t) => chrome.tabs.ungroup(t.id).catch(() => {})));
+  } catch {
+    /* decoration; sharing works without it */
   }
 }
 
@@ -711,6 +745,7 @@ async function explainDetach(tabId) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => unshare(tabId, "tab closed", { detach: false }));
+chrome.tabs.onCreated.addListener((tab) => void leaveGroup(tab.id));
 
 chrome.tabs.onUpdated.addListener((tabId, change, tabNow) => {
   if (change.groupId > -1 && !shared.has(tabId)) return void joinedGroup(tabId, change.groupId);
@@ -847,6 +882,7 @@ async function boot() {
   const verified = restored.filter(tab => tab && shared.get(tab.tabId) === tab);
   shared.clear();
   for (const tab of verified) shared.set(tab.tabId, tab);
+  await tidyGroups();
   if (pairing) {
     link = "pairing";
     poll();

@@ -16,8 +16,13 @@ type State = {
 const workerSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8").replace(/^import .*;\n/gm, "");
 const tabIds = [11, 22, 33];
 
-/** Run the shipped worker with virtual time; no browser, network, or real timers. */
-async function worker(session: { releaseAt?: number } = {}, local: Record<string, unknown> = {}) {
+type SeedTab = { id: number; url: string; windowId: number; groupId?: number };
+
+/**
+ * Run the shipped worker with virtual time; no browser, network, or real timers. `seed` is the
+ * tab strip as the worker finds it when it starts.
+ */
+async function worker(session: { releaseAt?: number } = {}, local: Record<string, unknown> = {}, seed: { tabs?: SeedTab[]; groups?: Array<{ id: number; title: string }> } = {}) {
   let now = 100_000;
   let timerId = 0;
   const timers = new Map<number, { at: number; period: number; fn: () => unknown }>();
@@ -37,14 +42,15 @@ async function worker(session: { releaseAt?: number } = {}, local: Record<string
   let detachedByChrome: (source: { tabId: number }, reason: string) => void = () => {};
   let detach: (() => Promise<void>) | undefined;
   let updated: (tabId: number, change: Frame, tab: Frame) => void;
+  let created: (tab: Frame) => void = () => {};
   let receive: (msg: Frame, sender: unknown, reply: (value: unknown) => void) => unknown;
   const storedSession: Record<string, unknown> = {
     shared: tabIds.map((tabId) => ({ tabId, sites: null, byAgent: false })), ...session,
   };
   const noopEvent = { addListener: () => {} };
   /** Tabs Chrome knows about beyond the restored shares, and the groups in the tab strip. */
-  const tabsById = new Map<number, { id: number; url: string; windowId: number }>();
-  const groups = new Map<number, { id: number; title: string }>();
+  const tabsById = new Map<number, SeedTab>((seed.tabs ?? []).map((t) => [t.id, { ...t }]));
+  const groups = new Map<number, { id: number; title: string }>((seed.groups ?? []).map((g) => [g.id, g]));
   const ungrouped: number[] = [];
   const storedLocal: Record<string, unknown> = {
     conn: { server: "https://tallylamp.example", token: "test-token", browserId: "browser", browserName: "Test browser" }, ...local,
@@ -112,9 +118,15 @@ async function worker(session: { releaseAt?: number } = {}, local: Record<string
     },
     tabs: {
       onRemoved: noopEvent, onUpdated: { addListener: (fn: typeof updated) => { updated = fn; } },
+      onCreated: { addListener: (fn: typeof created) => { created = fn; } },
       get: async (id: number) => tabsById.get(id) ?? Promise.reject(new Error(`No tab with id: ${id}.`)),
+      query: async ({ groupId }: { groupId?: number }) => [...tabsById.values()].filter((t) => groupId === undefined || t.groupId === groupId),
       group: async ({ groupId }: { groupId?: number }) => groupId ?? 1,
-      ungroup: async (id: number) => { ungrouped.push(id); },
+      ungroup: async (id: number) => {
+        ungrouped.push(id);
+        const tab = tabsById.get(id);
+        if (tab) tab.groupId = -1;
+      },
     },
     tabGroups: {
       get: async (id: number) => groups.get(id) ?? Promise.reject(new Error(`No group with id: ${id}.`)),
@@ -142,6 +154,7 @@ async function worker(session: { releaseAt?: number } = {}, local: Record<string
     shortcut: (name: string, tab: Frame) => shortcut(name, tab),
     detachByChrome: (tabId: number, reason: string) => detachedByChrome({ tabId }, reason),
     update: (tabId: number, change: Frame, tab: Frame) => updated(tabId, change, tab),
+    create: (tab: Frame) => created(tab),
     action: (type: string) => new Promise<unknown>(resolve => receive({ type }, {}, resolve)),
     setDetach: (callback: typeof detach) => { detach = callback; },
     setCommand: (callback: typeof command) => { command = callback; },
@@ -429,6 +442,60 @@ describe("Tallylamp Link sharing by dragging into the group", () => {
     const res = await ext.send({ type: "setGroupShares", on: false });
     assert.equal((res.state as unknown as { groupShares: boolean }).groupShares, false);
     assert.equal(ext.storedLocal.groupShares, false);
+  });
+});
+
+describe("Tallylamp Link keeps the group to shared tabs", () => {
+  const groups = [{ id: 7, title: "Tallylamp" }, { id: 8, title: "Reading" }];
+  /** Tab 11 is shared (restored at start) and sits in the Tallylamp group. */
+  const sharedInGroup: SeedTab = { id: 11, url: "https://example.test/11", windowId: 1, groupId: 7 };
+  const sharedTo = (ext: Awaited<ReturnType<typeof worker>>, tabId: number) =>
+    ext.sockets[0].sent.some((f) => f.event === "tab.shared" && (f.tab as { tabId: number }).tabId === tabId);
+
+  it("moves a tab that a shared page opens back out of the group, without sharing it", async () => {
+    const ext = await worker({}, {}, { groups, tabs: [sharedInGroup] });
+    ext.sockets[0].welcome();
+    await ext.flush();
+    // Chrome files the tab the shared page opened beside its opener, inside the group.
+    ext.tabsById.set(45, { id: 45, url: "https://elsewhere.test/", windowId: 1, groupId: 7 });
+    ext.create({ id: 45, groupId: 7 });
+    await ext.flush();
+    await ext.flush();
+    const state = await ext.state();
+    assert.deepEqual(ext.ungrouped, [45]);
+    assert.ok(!state.shared.some((t) => t.tabId === 45));
+    assert.ok(!sharedTo(ext, 45));
+    assert.ok(state.shared.some((t) => t.tabId === 11));
+  });
+
+  it("reads the tab's group again rather than trusting the event", async () => {
+    const ext = await worker({}, {}, { groups, tabs: [sharedInGroup] });
+    ext.tabsById.set(45, { id: 45, url: "https://elsewhere.test/", windowId: 1, groupId: 7 });
+    ext.create({ id: 45, groupId: -1 });
+    await ext.flush();
+    await ext.flush();
+    assert.deepEqual(ext.ungrouped, [45]);
+  });
+
+  it("leaves new tabs in other groups, and tabs already shared, where they are", async () => {
+    const ext = await worker({}, {}, { groups, tabs: [sharedInGroup] });
+    ext.tabsById.set(46, { id: 46, url: "https://news.test/", windowId: 1, groupId: 8 });
+    ext.create({ id: 46, groupId: 8 });
+    ext.create({ id: 11, groupId: 7 });
+    await ext.flush();
+    await ext.flush();
+    assert.deepEqual(ext.ungrouped, []);
+  });
+
+  it("on starting, moves out what an ended share left in the group and keeps what is still shared", async () => {
+    // A Reload, an update or a browser restart ends the share on tab 55; Chrome keeps the group.
+    const ext = await worker({}, {}, {
+      groups,
+      tabs: [sharedInGroup, { id: 55, url: "https://old.test/", windowId: 1, groupId: 7 }, { id: 66, url: "https://news.test/", windowId: 1, groupId: 8 }],
+    });
+    const state = await ext.state();
+    assert.deepEqual(ext.ungrouped, [55]);
+    assert.ok(state.shared.some((t) => t.tabId === 11));
   });
 });
 

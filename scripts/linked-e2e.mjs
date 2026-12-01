@@ -104,6 +104,18 @@ try {
   check("sharing the Tallylamp dashboard itself is refused", dash.ok === false && /Tallylamp dashboard/.test(dash.error), dash.error);
   const sharedRes = await inExt(`return await chrome.runtime.sendMessage({type:"shareTab", tabId:${tabId}, site:"127.0.0.1"})`);
   check("chrome.debugger attaches and the tab is shared", sharedRes.ok && sharedRes.state.shared.length === 1, sharedRes.error ?? JSON.stringify(sharedRes.state.shared));
+  // The orange group is the tab strip's mark for what an agent can use, so it may only hold shared
+  // tabs. Chrome files a tab that a shared page opens straight into the opener's group.
+  const groupOf = (id) => inExt(`return (await chrome.tabs.get(${id})).groupId`);
+  const sharedGroup = await groupOf(tabId);
+  check("the shared tab joins the Tallylamp group", sharedGroup > -1, sharedGroup);
+  await inExt(`await chrome.debugger.sendCommand({tabId:${tabId}}, "Runtime.evaluate", {expression:"window.open('/two?opened'); 1", userGesture:true}); return 1`);
+  await sleep(1000);
+  const opened = await inExt(`return (await chrome.tabs.query({})).find(t=>(t.url||t.pendingUrl||"").endsWith("?opened"))`);
+  st = await state();
+  check("a tab the shared page opens is moved out of the group, and is not shared", opened?.groupId === -1 && !st.shared.some((t) => t.tabId === opened.id) && (await groupOf(tabId)) === sharedGroup,
+    JSON.stringify({ opened: opened && [opened.id, opened.groupId], opener: await groupOf(tabId), shared: st.shared.map((t) => t.tabId) }));
+  if (opened) await inExt(`await chrome.tabs.remove(${opened.id}); return 1`);
 
   // A transient link failure must keep all existing debugger attachments and replay them to
   // the server. The user should not need Stop -> Share to make three tabs usable again.
@@ -137,6 +149,8 @@ try {
   const away = await call("navigate_page", { pageId: 1, url: "https://example.com/" }); check("navigating off the shared site is refused by the extension", /shared for 127\.0\.0\.1 only/.test(away.text), away.text);
   const np = await call("new_page", { url: `http://127.0.0.1:${PP}/two` }); check("new_page opens an agent tab in the person's browser", !np.err, np.text);
   st = await state(); check("the agent's tab is tracked as opened by agent", st.shared.some((t) => t.byAgent), JSON.stringify(st.shared.map((t) => [t.url, t.byAgent])));
+  const agentTab = st.shared.find((t) => t.byAgent)?.tabId;
+  check("and it stays in the Tallylamp group", agentTab !== undefined && (await groupOf(agentTab)) > -1, agentTab && await groupOf(agentTab));
   // Same hostname as the shared site, so only the server rule stands between the agent and it.
   const toDash = await call("navigate_page", { pageId: 1, url: `${base}/` }); check("navigate_page to the linked server's dashboard is refused", /Tallylamp dashboard/.test(toDash.text), toDash.text);
   await call("evaluate_script", { pageId: 1, function: `() => { location.href = ${JSON.stringify(base + "/")}; }` }); await sleep(1500);
@@ -209,6 +223,29 @@ try {
   await sleep(4500);
   const t0 = Date.now(); const snap4 = await call("take_snapshot", { pageId: await pageOf("crosssite") });
   check("a cross-site frame that loads after the agent connected is snapshotted, frame included", crossShare.ok && !snap4.err && /Second/.test(snap4.text) && Date.now() - t0 < 10_000, `${Date.now() - t0}ms ${snap4.text}`);
+  // Reloading the extension (or updating it, or restarting Chrome) ends every share, but Chrome
+  // keeps the tab group. What comes back up must not leave those tabs looking shared.
+  const reloadTab = crossShare.state.shared.at(-1)?.tabId ?? -1;
+  const reloadGroup = await inExt2(`return (await chrome.tabs.get(${reloadTab})).groupId`).catch(() => -1);
+  check("before a Reload, the shared tab is in the Tallylamp group", reloadGroup > -1, reloadGroup);
+  // Loading the same folder again is the Reload button. chrome.runtime.reload() would unload an
+  // extension loaded this way for good.
+  await send2("Extensions.loadUnpacked", { path: EXT });
+  // A panel opened before the extension is back up is an error page with no chrome.tabs.
+  let inExt3 = null;
+  for (let i = 0; i < 10 && !inExt3; i++) {
+    await sleep(1000);
+    const panel = await panelOf(send2, ext2);
+    if ((await panel(`return typeof chrome.tabs?.get`).catch(() => null)) === "function") inExt3 = panel;
+  }
+  const reloaded = inExt3 && await inExt3(`return (await chrome.runtime.sendMessage({type:"getState"})).state.shared.map((t) => t.tabId)`).catch(() => null);
+  check("a Reload ends every share", Array.isArray(reloaded) && !reloaded.includes(reloadTab), JSON.stringify(reloaded));
+  inExt3 ??= async () => { throw new Error("the extension did not come back after a Reload"); };
+  // An error is an answer too, never a pass: the tab must still be open, and out of the group.
+  const afterReload = async () => { try { return await inExt3(`const t = await chrome.tabs.get(${reloadTab}); return { groupId: t.groupId, inGroup: (await chrome.tabs.query({groupId:${reloadGroup}})).length }`); } catch (e) { return { error: String(e?.message ?? e) }; } };
+  let left = await afterReload();
+  for (let i = 0; i < 10 && !(left.groupId === -1 && left.inGroup === 0); i++) { await sleep(300); left = await afterReload(); }
+  check("after a Reload, no unshared tab is left in the group", reloadGroup > -1 && left.groupId === -1 && left.inGroup === 0, JSON.stringify(left));
 } catch (e) { check("script ran to completion", false, e.stack ?? e); }
 finally { for (const c of chromes) c.kill("SIGKILL"); svc.kill("SIGTERM"); pages.close(); }
 log(failed ? `\n${failed} FAILED` : "\nALL PASSED"); await sleep(300); process.exit(failed ? 1 : 0);
