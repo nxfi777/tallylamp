@@ -68,6 +68,11 @@ function openModal(title, build, onClose, { dismissible = true, className = "" }
     if (onClose) onClose(result);
   }
   function onKey(e) {
+    const active = document.activeElement;
+    if (active && active.dataset && active.dataset.captureKeys === "true") {
+      if (e.key === "Escape") { e.preventDefault(); active.blur(); return; }
+      if (e.key === "Tab") return;
+    }
     if (e.key === "Escape") { e.preventDefault(); if (dismissible) close(); return; }
     if (e.key !== "Tab") return;
     const stops = [...box.querySelectorAll("input, textarea, select, button, summary")].filter((el) => {
@@ -4741,8 +4746,25 @@ async function openAndroidViewer(device, mode) {
   const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
   const wsUrl = `${wsProto}//${location.host}/api/v1/android-devices/${device.id}/view?ticket=${encodeURIComponent(ticketRes.ticket)}`;
 
+  let textBuf = "";
+  let textTimer = null;
+  let feedbackTimer = null;
+  let wheelAt = 0;
+
+  const flushText = () => {
+    if (textTimer) { clearTimeout(textTimer); textTimer = null; }
+    if (!textBuf) return;
+    const chunk = textBuf;
+    textBuf = "";
+    if (mode === "control" && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "action", action: "text", text: chunk }));
+    }
+  };
+
   const release = async () => {
+    flushText();
     clearInterval(heartbeat);
+    clearTimeout(feedbackTimer);
     heartbeat = null;
     try { ws?.close(); } catch {}
     ws = null;
@@ -4760,12 +4782,87 @@ async function openAndroidViewer(device, mode) {
   }
 
   openModal(`${device.name} — ${mode === "control" ? "Control" : "Watch"}`, (close) => {
-    const statusEl = h("div", { class: "sub" }, "Connecting to device stream…");
-    const img = h("img", { class: "android-frame", alt: `Live screen of ${device.name}`, draggable: "false" });
-    const stage = h("div", { class: `android-stage${mode === "control" ? " control" : ""}` }, img);
+    const modePill = mode === "control"
+      ? h("span", { class: "pill warn" }, h("span", { class: "pill-dot live" }), "In control")
+      : h("span", { class: "pill" }, h("span", { class: "pill-dot" }), "Watching");
+    const statusEl = h("div", { class: "sub android-status", role: "status", "aria-live": "polite" }, "Connecting to device stream…");
+    const loadingEl = h("div", { class: "android-loading" }, "Connecting to device…");
+    const img = h("img", { class: "android-frame", alt: `Live screen of ${device.name}`, draggable: "false", hidden: true });
+    const stage = h("div", {
+      class: `android-stage${mode === "control" ? " control" : ""}`,
+      ...(mode === "control" ? {
+        tabindex: "0",
+        "data-capture-keys": "true",
+        role: "application",
+        "aria-label": `${device.name} screen. Click to tap, drag or scroll to swipe, type or paste directly.`,
+      } : {}),
+    }, loadingEl, img);
+
+    const kbdDot = h("span", { class: "android-kbd-dot", "aria-hidden": "true" });
+    const kbdText = h("span", {}, "Click screen to type or paste");
+    const kbdBtn = mode === "control"
+      ? h("button", {
+          class: "android-kbd-pill",
+          type: "button",
+          onClick: () => stage.focus({ preventScroll: true }),
+        }, icon(ICON_KEYBOARD), kbdDot, kbdText)
+      : null;
+
+    let baseStatus = mode === "control"
+      ? "Click to tap, drag or scroll to swipe. Type or paste directly."
+      : "Read-only live view.";
+
+    const flashStatus = (msg) => {
+      statusEl.textContent = msg;
+      clearTimeout(feedbackTimer);
+      feedbackTimer = setTimeout(() => { statusEl.textContent = baseStatus; }, 1800);
+    };
+
+    const syncFocusUi = () => {
+      if (!kbdBtn) return;
+      const focused = document.activeElement === stage;
+      stage.classList.toggle("is-focused", focused);
+      kbdBtn.classList.toggle("is-active", focused);
+      kbdText.textContent = focused
+        ? "Keyboard active — type or paste (⌘V)"
+        : "Click screen to type or paste";
+    };
+
+    const showRipple = (clientX, clientY) => {
+      const sRect = stage.getBoundingClientRect();
+      const dot = h("span", {
+        class: "android-tap-ripple",
+        style: `left:${Math.round(clientX - sRect.left)}px;top:${Math.round(clientY - sRect.top)}px`,
+        "aria-hidden": "true",
+      });
+      stage.append(dot);
+      setTimeout(() => dot.remove(), 420);
+    };
+
     const sendAction = (payload) => {
       if (mode !== "control" || !ws || ws.readyState !== WebSocket.OPEN) return;
+      if (payload.action !== "text") flushText();
       ws.send(JSON.stringify({ type: "action", ...payload }));
+    };
+
+    const queueText = (ch) => {
+      textBuf += ch;
+      if (textBuf.length >= 32) {
+        flushText();
+        return;
+      }
+      clearTimeout(textTimer);
+      textTimer = setTimeout(flushText, 85);
+    };
+
+    const KEY_MAP = {
+      Enter: "ENTER",
+      Backspace: "DEL",
+      Tab: "TAB",
+      ArrowUp: "DPAD_UP",
+      ArrowDown: "DPAD_DOWN",
+      ArrowLeft: "DPAD_LEFT",
+      ArrowRight: "DPAD_RIGHT",
     };
 
     if (mode === "control") {
@@ -4777,8 +4874,13 @@ async function openAndroidViewer(device, mode) {
         const y = Math.max(0, Math.min(nativeH - 1, Math.round(((ev.clientY - rect.top) / rect.height) * nativeH)));
         return { x, y, t: performance.now(), cx: ev.clientX, cy: ev.clientY };
       };
+      stage.addEventListener("focus", syncFocusUi);
+      stage.addEventListener("blur", () => { flushText(); syncFocusUi(); });
+
       img.addEventListener("pointerdown", (ev) => {
         ev.preventDefault();
+        stage.focus({ preventScroll: true });
+        syncFocusUi();
         img.setPointerCapture?.(ev.pointerId);
         down = toNative(ev);
       });
@@ -4790,19 +4892,87 @@ async function openAndroidViewer(device, mode) {
         if (!up) return;
         const dist = Math.hypot(up.cx - start.cx, up.cy - start.cy);
         if (dist < 14) {
+          showRipple(up.cx, up.cy);
           sendAction({ action: "tap", x: up.x, y: up.y });
         } else {
+          showRipple(up.cx, up.cy);
           const durationMs = Math.max(80, Math.min(1500, Math.round(up.t - start.t) || 300));
           sendAction({ action: "swipe", x1: start.x, y1: start.y, x2: up.x, y2: up.y, durationMs });
         }
       });
+      img.addEventListener("contextmenu", (ev) => ev.preventDefault());
+
+      stage.addEventListener("wheel", (ev) => {
+        const p = toNative(ev);
+        if (!p) return;
+        ev.preventDefault();
+        const now = performance.now();
+        if (now - wheelAt < 220) return;
+        wheelAt = now;
+        const delta = Math.round(Math.max(-nativeH * 0.42, Math.min(nativeH * 0.42, -ev.deltaY * 1.4)));
+        if (Math.abs(delta) < 16) return;
+        const y1 = Math.max(40, Math.min(nativeH - 40, p.y));
+        const y2 = Math.max(40, Math.min(nativeH - 40, y1 + delta));
+        sendAction({ action: "swipe", x1: p.x, y1, x2: p.x, y2, durationMs: 220 });
+      }, { passive: false });
+
+      stage.addEventListener("keydown", (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && (ev.key === "v" || ev.key === "V")) return;
+        if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        if (ev.key === "Escape") { ev.preventDefault(); stage.blur(); return; }
+        const mapped = KEY_MAP[ev.key];
+        if (mapped) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          sendAction({ action: "keyevent", keyevent: mapped });
+          return;
+        }
+        if (ev.key.length === 1 && !/[ -]/.test(ev.key)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          queueText(ev.key);
+        }
+      });
+
+      stage.addEventListener("paste", (ev) => {
+        const raw = ev.clipboardData && ev.clipboardData.getData("text/plain");
+        if (!raw) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const clean = raw.replace(/[ -]+/g, "");
+        if (!clean) return;
+        const capped = clean.slice(0, 500);
+        flushText();
+        sendAction({ action: "text", text: capped });
+        flashStatus(capped.length < clean.length ? "Pasted first 500 characters." : `Pasted ${capped.length} characters.`);
+      });
     }
 
-    const textInput = mode === "control" ? h("input", { type: "text", placeholder: "Type text to send to device…" }) : null;
+    const textInput = mode === "control"
+      ? h("input", { type: "text", placeholder: "Fallback: send text manually…", "aria-label": "Send text manually to device" })
+      : null;
     const sendText = () => {
       if (!textInput || !textInput.value) return;
-      sendAction({ action: "text", text: textInput.value });
+      const clean = textInput.value.replace(/[ -]+/g, "").slice(0, 500);
+      if (!clean) return;
+      sendAction({ action: "text", text: clean });
       textInput.value = "";
+      flashStatus("Sent text to device.");
+      stage.focus({ preventScroll: true });
+    };
+
+    const openAppDrawer = () => {
+      const cx = Math.round(nativeW / 2);
+      sendAction({
+        action: "swipe",
+        x1: cx,
+        y1: Math.round(nativeH * 0.90),
+        x2: cx,
+        y2: Math.round(nativeH * 0.25),
+        durationMs: 280,
+      });
+      flashStatus("Swiped up for App drawer.");
+      stage.focus({ preventScroll: true });
     };
 
     ws = new WebSocket(wsUrl);
@@ -4812,43 +4982,73 @@ async function openAndroidViewer(device, mode) {
         if (m.type === "ready") {
           if (m.width) nativeW = m.width;
           if (m.height) nativeH = m.height;
-          statusEl.textContent = mode === "control"
-            ? `You hold control (${nativeW}×${nativeH}). Click to tap, drag to swipe. Agent actions pause until you return control.`
-            : `Watching (${nativeW}×${nativeH}). Read-only stream.`;
+          baseStatus = mode === "control"
+            ? `${nativeW}×${nativeH} · Agent actions pause until you return control.`
+            : `${nativeW}×${nativeH} · Read-only stream.`;
+          statusEl.textContent = baseStatus;
+          if (mode === "control") {
+            requestAnimationFrame(() => { stage.focus({ preventScroll: true }); syncFocusUi(); });
+          }
         } else if (m.type === "frame") {
           if (m.width) nativeW = m.width;
           if (m.height) nativeH = m.height;
+          if (img.hidden) { img.hidden = false; loadingEl.hidden = true; }
           img.src = `data:${m.mimeType || "image/png"};base64,${m.data}`;
         } else if (m.type === "error") {
-          statusEl.textContent = m.message || "Device viewer error";
+          statusEl.textContent = m.message || "Device viewer error.";
+          loadingEl.textContent = m.message || "Device viewer error.";
         }
       } catch {}
     };
     ws.onclose = () => {
       statusEl.textContent = "Stream closed.";
+      if (img.hidden) loadingEl.textContent = "Stream closed.";
     };
 
+    const navBtn = (svgInner, label, onClick) => h("button", {
+      class: "android-nav-btn",
+      type: "button",
+      onClick: () => { onClick(); stage.focus({ preventScroll: true }); },
+    }, icon(svgInner), h("span", {}, label));
+
+    const ICON_ANDROID_HOME = '<circle cx="12" cy="12" r="7"/>';
+    const ICON_ANDROID_RECENTS = '<rect x="5" y="5" width="14" height="14" rx="2.5"/>';
+    const ICON_ANDROID_DRAWER = '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>';
+
+    const hardwareBar = mode === "control"
+      ? h("div", { class: "android-nav-bar", role: "toolbar", "aria-label": "Android navigation" },
+          navBtn(ICON_BACK, "Back", () => sendAction({ action: "keyevent", keyevent: "BACK" })),
+          navBtn(ICON_ANDROID_HOME, "Home", () => sendAction({ action: "keyevent", keyevent: "HOME" })),
+          navBtn(ICON_ANDROID_RECENTS, "Recents", () => sendAction({ action: "keyevent", keyevent: "APP_SWITCH" })),
+          navBtn(ICON_ANDROID_DRAWER, "App drawer", openAppDrawer))
+      : null;
+
+    const deviceShell = h("div", { class: "android-device-shell" }, stage, hardwareBar);
+
+    const manualFallback = mode === "control"
+      ? h("details", { class: "android-manual-text" },
+          h("summary", {}, "Manual text box"),
+          h("form", { class: "android-text-bar", onSubmit: (e) => { e.preventDefault(); sendText(); } },
+            textInput,
+            h("button", { class: "btn sm", type: "submit" }, "Send")))
+      : null;
+
     return [
-      h("h2", {}, `${device.name}`),
-      statusEl,
-      stage,
-      mode === "control" ? h("div", { class: "android-controls" },
-        h("button", { class: "btn sm", type: "button", onClick: () => sendAction({ action: "keyevent", keyevent: "BACK" }) }, "Back"),
-        h("button", { class: "btn sm", type: "button", onClick: () => sendAction({ action: "keyevent", keyevent: "HOME" }) }, "Home"),
-        h("button", { class: "btn sm", type: "button", onClick: () => sendAction({ action: "keyevent", keyevent: "APP_SWITCH" }) }, "Apps"),
-        h("button", { class: "btn sm", type: "button", onClick: () => sendAction({ action: "keyevent", keyevent: "ENTER" }) }, "Enter"),
-        h("button", { class: "btn sm", type: "button", onClick: () => sendAction({ action: "keyevent", keyevent: "DEL" }) }, "Backspace")) : null,
-      mode === "control" ? h("form", { class: "android-text-bar", onSubmit: (e) => { e.preventDefault(); sendText(); } },
-        textInput,
-        h("button", { class: "btn sm", type: "submit" }, "Send")) : null,
-      h("div", { class: "row modal-foot" },
+      h("div", { class: "android-modal-head" },
+        h("div", { class: "android-modal-title" },
+          h("h2", {}, device.name),
+          statusEl),
+        modePill),
+      mode === "control" ? h("div", { class: "android-kbd-row" }, kbdBtn) : null,
+      deviceShell,
+      manualFallback,
+      h("div", { class: "row modal-foot android-modal-foot" },
         h("button", { class: "btn primary", type: "button", onClick: () => close() }, mode === "control" ? "Return control" : "Close")),
     ];
   }, () => {
     void release().then(() => { if (route().name === "android") void androidView(); });
   }, { className: "android-viewer-modal" });
 }
-
 async function removeGatewayUi(g) {
   if (!(await confirmDialog({ title: `Remove ${g.name}?`, action: "Remove gateway", danger: true,
     body: "Its command stops on that computer, and its token stops working." }))) return;
