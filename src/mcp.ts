@@ -41,6 +41,13 @@ import { agentDesktop } from "./agent-desktop.js";
 import { exited } from "./chrome.js";
 import { readPidLimit } from "./host-limits.js";
 import { LINKED_BRIDGE_THREADS } from "./linked-bridge.js";
+import {
+  ANDROID_KEYEVENTS,
+  androidAction,
+  androidScreenshot,
+  androidUiTree,
+  listAndroidDevices,
+} from "./android.js";
 
 /**
  * Exported so the read-level test can iterate the real set rather than a copy of it. A copy
@@ -147,6 +154,8 @@ To debug a Chrome extension, use a browser whose extensionsEnabled is true. Ther
 A browser whose kind is "linked" is a person's own browser, reached through the Tallylamp Link extension. You can only use tabs that person has shared, and link.sharedTabs lists them. If link.online is false, or no tab is shared, you cannot fix that yourself: ask the user to open that browser and press Share this tab in the extension, then continue. A tab may be shared for one site only, and navigating away from it is then refused; ask the user to share it for any site if the task needs that. On a linked browser you cannot upload local files, read the browser-wide cookie jar, resize or close the window, close tabs you did not open, save the profile, use a proxy or tunnel, reach its extensions, or lend or borrow it. Only the agents the user ticked for it in the dashboard can use it; if one you need is not in your browser list, ask the user to add you on its page in the dashboard. The person can stop sharing at any moment, so expect a tab to disappear mid-task and say so plainly when it does. tallylamp_stop_browser hands every shared tab back to them.
 
 The host may cap processes and threads for all browsers together. A browser with pinned: true is one the operator keeps room for; do not stop, delete or repurpose it unless asked. A browser with starred: true is one the operator marked as important; do not delete or repurpose it unless asked. If a start fails with fleet_full, the host is out of room: stop a browser you no longer need rather than retrying in a loop. If the error says the administrator can reset the browser's thread counts, tell the user; an agent cannot reset them. A browser whose status is "unhealthy" was found broken and is being restarted; wait a few seconds and call tallylamp_use_browser again. Notes starting with [tallylamp] on a tool result say what happened to your browser; tell the user when one says a browser was stopped or restarted. A browser whose worker field is set runs on another host. Drive it the same way: every tool works there, including upload_file, tunnels and the desktop tools. Only saving it as a saved profile and install_extension are refused there, with a message saying so; ask the user to move the browser to the main instance if the task needs that. A browser whose gateway field is set reaches the web through a computer of the operator's, so sites see that connection rather than this host's. When its gateway.online is false, every page in it fails to load (ERR_TUNNEL_CONNECTION_FAILED): tell the user to start that gateway instead of retrying. Only the operator can choose or change a browser's gateway.
+
+First-class Android devices are connected through tallylamp android (Redroid, AVD, or USB phone). Call tallylamp_list_android_devices to discover devices granted to this agent. Use tallylamp_android_screenshot (lossless native PNG) and tallylamp_android_ui_tree (parsed UI nodes with bounds) to inspect the screen, and tallylamp_android_action for tap, swipe, text, keyevent, open_url, or open_app. If an action returns human_controlling_device, stop automated input and retry once the human releases control; screenshots and UI-tree reads remain available during human control.
 
 For routine cleanup, use tallylamp_stop_browser rather than tallylamp_delete_browser to retain a persistent profile. Delete saved browser state only when the user explicitly asks to remove it. If a site needs human input, ask the user to take control of the named browser and wait for them to return control; never promise a CAPTCHA bypass.`;
 
@@ -517,6 +526,73 @@ export const LIFECYCLE_TOOLS: Tool[] = [
       required: ["browserId", "granteeId"],
       properties: { browserId: { type: "string" }, granteeId: { type: "string" } },
     },
+  },
+  {
+    name: "tallylamp_list_android_devices",
+    description:
+      "List Android devices this agent is allowed to access, including online status, native screen dimensions, access level, and whether a human currently holds control.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+  },
+  {
+    name: "tallylamp_android_screenshot",
+    description:
+      "Capture a lossless native-resolution PNG screenshot from a connected Android device. Works under read or control access and while a human holds control.",
+    inputSchema: {
+      type: "object",
+      required: ["deviceId"],
+      additionalProperties: false,
+      properties: {
+        deviceId: { type: "string", minLength: 1, description: "Target Android device ID from tallylamp_list_android_devices." },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+  },
+  {
+    name: "tallylamp_android_ui_tree",
+    description:
+      "Dump the current Android UI hierarchy via uiautomator, returning parsed nodes with text, contentDesc, resourceId, and bounds (left, top, right, bottom, cx, cy). Works under read or control access and while a human holds control.",
+    inputSchema: {
+      type: "object",
+      required: ["deviceId"],
+      additionalProperties: false,
+      properties: {
+        deviceId: { type: "string", minLength: 1, description: "Target Android device ID from tallylamp_list_android_devices." },
+        includeXml: { type: "boolean", description: "Default false. When true, also returns raw uiautomator XML." },
+        interactiveOnly: { type: "boolean", description: "Default false. When true, keeps only nodes with text, contentDesc, clickable, or scrollable." },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+  },
+  {
+    name: "tallylamp_android_action",
+    description:
+      "Perform an atomic input or launch action on a connected Android device (tap, swipe, text, keyevent, open_url, open_app). Requires control access and returns retryable human_controlling_device while a human holds control.",
+    inputSchema: {
+      type: "object",
+      required: ["deviceId", "action"],
+      additionalProperties: false,
+      properties: {
+        deviceId: { type: "string", minLength: 1, description: "Target Android device ID from tallylamp_list_android_devices." },
+        action: { type: "string", enum: ["tap", "swipe", "text", "keyevent", "open_url", "open_app"] },
+        x: { type: "integer", minimum: 0 },
+        y: { type: "integer", minimum: 0 },
+        x1: { type: "integer", minimum: 0 },
+        y1: { type: "integer", minimum: 0 },
+        x2: { type: "integer", minimum: 0 },
+        y2: { type: "integer", minimum: 0 },
+        durationMs: { type: "integer", minimum: 50, maximum: 5000 },
+        text: { type: "string", minLength: 1, maxLength: 500 },
+        keyevent: { type: "string", enum: [...ANDROID_KEYEVENTS] },
+        url: { type: "string", minLength: 8, maxLength: 2048 },
+        package: { type: "string", pattern: "^[a-zA-Z0-9._]{1,128}$" },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true },
   },
 ];
 
@@ -1190,6 +1266,48 @@ export class McpGateway {
   private async callLifecycle(session: Session, name: string, args: Record<string, unknown>, context: BrowserCall) {
     const p = session.principal;
     try {
+      if (name === "tallylamp_list_android_devices") {
+        return { content: [{ type: "text" as const, text: JSON.stringify({ devices: listAndroidDevices(p) }) }] };
+      }
+      if (name === "tallylamp_android_screenshot") {
+        const id = typeof args.deviceId === "string" ? args.deviceId.trim() : "";
+        if (!id) throw Err.invalid("deviceId is required");
+        const shot = await androidScreenshot(p, id);
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify({
+                deviceId: shot.deviceId,
+                width: shot.width,
+                height: shot.height,
+                mimeType: shot.mimeType,
+                capturedAt: shot.capturedAt,
+              }),
+            },
+            {
+              type: "image" as const,
+              mimeType: shot.mimeType,
+              data: shot.image.toString("base64"),
+            },
+          ],
+        };
+      }
+      if (name === "tallylamp_android_ui_tree") {
+        const id = typeof args.deviceId === "string" ? args.deviceId.trim() : "";
+        if (!id) throw Err.invalid("deviceId is required");
+        const tree = await androidUiTree(p, id, {
+          includeXml: args.includeXml === true,
+          interactiveOnly: args.interactiveOnly === true,
+        });
+        return { content: [{ type: "text" as const, text: JSON.stringify(tree) }] };
+      }
+      if (name === "tallylamp_android_action") {
+        const id = typeof args.deviceId === "string" ? args.deviceId.trim() : "";
+        if (!id) throw Err.invalid("deviceId is required");
+        const result = await androidAction(p, id, args);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+      }
       if (name === "tallylamp_desktop_screenshot" || name === "tallylamp_desktop_action") {
         const id = String(args.browserId ?? context.browserId ?? "");
         if (!id) throw Err.invalid("pass browserId or bind a browser first");

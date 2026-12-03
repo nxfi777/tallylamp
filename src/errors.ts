@@ -20,6 +20,12 @@ export const Err = {
   fleetFull: (m = "browser fleet is full") => new AppError("fleet_full", m, 429, true),
   humanControlling: (m = "browser is controlled by a human; retry later") =>
     new AppError("human_controlling_browser", m, 409, true),
+  humanControllingDevice: (m = "android device is controlled by a human; retry later") =>
+    new AppError("human_controlling_device", m, 409, true),
+  deviceUnavailable: (m = "android device unavailable") =>
+    new AppError("device_unavailable", m, 409, true),
+  deviceRpcTimeout: (m = "android device timed out") =>
+    new AppError("device_rpc_timeout", m, 504, true),
   alreadyControlled: (m = "browser already has a controller") => new AppError("already_controlled", m, 409),
   credentialRevoked: (m = "credential revoked") => new AppError("credential_revoked", m, 401),
   rateLimited: (m = "rate limited") => new AppError("rate_limited", m, 429, true),

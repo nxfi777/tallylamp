@@ -1613,3 +1613,32 @@ body.busy::before {
 .who.busy { display: flex; align-items: center; gap: 4px; margin-left: -2px; color: var(--text); }
 .thumb-busy { display: inline-flex; align-items: center; gap: 6px; }
 .pill.agent { gap: 5px; padding-left: 3px; color: var(--text); }
+
+/* Android live viewer modal */
+.modal-box.android-viewer-modal { width: min(460px, 94vw); }
+.android-stage {
+  margin-top: 12px; display: flex; align-items: center; justify-content: center;
+  min-height: 280px; max-height: 64vh; overflow: hidden;
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius-md, 10px);
+  user-select: none; -webkit-user-select: none; touch-action: none;
+}
+.android-stage img.android-frame {
+  display: block; max-width: 100%; max-height: 64vh; width: auto; height: auto;
+  object-fit: contain; draggable: false;
+}
+.android-stage.control img.android-frame { cursor: crosshair; }
+.android-controls {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; align-items: center;
+}
+.android-text-bar {
+  display: flex; gap: 6px; margin-top: 8px;
+}
+.android-text-bar input {
+  flex: 1; min-width: 0;
+}
+.android-agent-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 0; border-bottom: 1px solid var(--line);
+}
+.android-agent-row:last-child { border-bottom: 0; }
+.ocard-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }

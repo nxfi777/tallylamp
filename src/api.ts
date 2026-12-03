@@ -25,6 +25,21 @@ import type { BrowserManager } from "./browsers.js";
 import { inbox, answerRequest, revokeGrant } from "./lending.js";
 import { assertMaySeeTunnels, createTunnel, listTunnels, revokeTunnel, tunnelIsConnected } from "./tunnels.js";
 import { createGateway, gatewayCommand, gatewayView, listGateways, removeGateway } from "./gateways.js";
+import {
+  androidCommand,
+  androidControlState,
+  androidDeviceRow,
+  androidDeviceView,
+  createAndroidDevice,
+  heartbeatAndroidControl,
+  listAndroidDevices,
+  releaseAndroidControl,
+  removeAndroidDevice,
+  removeAndroidDeviceAccess,
+  setAndroidDeviceAccess,
+  takeAndroidControl,
+} from "./android.js";
+import { issueAndroidViewerTicket } from "./android-viewer.js";
 import { audit, listActivity, listAudit } from "./audit.js";
 import { approvePairing, denyPairing, describePairing, dropLinksFor, linkedAccess, pollPairing, setLinkedAccess, startPairing } from "./linked.js";
 import { hub } from "./events.js";
@@ -250,6 +265,54 @@ export function mountApi(app: Express, browsers: BrowserManager): void {
   api.delete("/api/v1/gateways/:id", requireAdmin, (req, res) => {
     removeGateway(req.principal!, req.params.id);
     res.json({ removed: req.params.id });
+  });
+  // First-class Android devices connected via `tallylamp android` over outbound WebSocket.
+  api.get("/api/v1/android-devices", (req, res) => {
+    res.json({ devices: listAndroidDevices(req.principal!) });
+  });
+  api.post("/api/v1/android-devices", requireAdmin, (req, res) => {
+    const { row, token } = createAndroidDevice(req.principal!, {
+      name: req.body?.name,
+      metadata: req.body?.metadata,
+    });
+    res.status(201).json({ device: androidDeviceView(row, "control", true), token, command: androidCommand(token) });
+  });
+  api.delete("/api/v1/android-devices/:id", requireAdmin, (req, res) => {
+    removeAndroidDevice(req.principal!, req.params.id);
+    res.json({ removed: req.params.id });
+  });
+  api.put("/api/v1/android-devices/:id/agents/:agentId", requireAdmin, (req, res) => {
+    setAndroidDeviceAccess(req.principal!, req.params.id, req.params.agentId, req.body?.access);
+    res.json({ device: androidDeviceView(androidDeviceRow(req.params.id), "control", true) });
+  });
+  api.delete("/api/v1/android-devices/:id/agents/:agentId", requireAdmin, (req, res) => {
+    removeAndroidDeviceAccess(req.principal!, req.params.id, req.params.agentId);
+    res.json({ device: androidDeviceView(androidDeviceRow(req.params.id), "control", true) });
+  });
+  api.post("/api/v1/android-devices/:id/control", requireAdmin, (req, res) => {
+    res.json({ control: takeAndroidControl(req.params.id, req.principal!) });
+  });
+  api.post("/api/v1/android-devices/:id/control/take", requireAdmin, (req, res) => {
+    res.json({ control: takeAndroidControl(req.params.id, req.principal!) });
+  });
+  api.delete("/api/v1/android-devices/:id/control", requireAdmin, (req, res) => {
+    res.json({ control: releaseAndroidControl(req.params.id, req.principal!) });
+  });
+  api.post("/api/v1/android-devices/:id/control/release", requireAdmin, (req, res) => {
+    res.json({ control: releaseAndroidControl(req.params.id, req.principal!) });
+  });
+  api.post("/api/v1/android-devices/:id/control/heartbeat", requireAdmin, (req, res) => {
+    const state = heartbeatAndroidControl(req.params.id, String(req.body?.leaseToken ?? ""), req.principal!);
+    res.json({ control: state });
+  });
+  api.post("/api/v1/android-devices/:id/viewer-ticket", requireAdmin, (req, res) => {
+    const row = androidDeviceRow(req.params.id);
+    const mode = req.body?.mode === "control" ? "control" : "watch";
+    if (mode === "control" && androidControlState(row.id).controllerType !== "human") {
+      throw Err.unauthorized("take control before requesting an interactive viewer");
+    }
+    const ticket = issueAndroidViewerTicket(row.id, adminTicketRef(req.sessionToken), mode);
+    res.json({ ticket, expiresInSec: Math.floor(config.viewerTicketTtlMs / 1000), mode });
   });
   api.put("/api/v1/browsers/:id/gateway", requireAdmin, (req, res) => {
     if (!req.body || !("gatewayId" in req.body)) {

@@ -17,6 +17,7 @@ Usage:
   tallylamp tunnel PORT --tunnel-id ID          (with TALLYLAMP_TUNNEL_TOKEN set)
   tallylamp gateway [--ports 80,443] [--allow-sleep]   (with TALLYLAMP_GATEWAY_TOKEN set)
   tallylamp gateway --check ADDRESS[:PORT]
+  tallylamp android [--serial SERIAL] [--adb PATH] [--allow-sleep]  (with TALLYLAMP_ANDROID_TOKEN set)
 
 Tunnel:
   Lets one Tallylamp browser reach one private address on THIS machine, over a socket this
@@ -38,6 +39,8 @@ Env:
   TALLYLAMP_TOKEN  admin secret or agent bearer
   TALLYLAMP_TUNNEL_TOKEN  a tunnel's connect token, for the second tunnel form
   TALLYLAMP_GATEWAY_TOKEN  a gateway's token, shown once when the gateway is added
+  TALLYLAMP_ANDROID_TOKEN  an Android device token, shown once when the device is added
+  TALLYLAMP_ANDROID_SERIAL optional ADB device serial (auto-detected if only one device is attached)
 
 Transfer:
   Export stops selected browsers and leaves them stopped; source data is retained.
@@ -164,6 +167,8 @@ if (cmd === "export") {
   await runTunnel([sub, ...rest]);
 } else if (cmd === "gateway") {
   await runGateway([sub, ...rest].filter((a) => a !== undefined));
+} else if (cmd === "android") {
+  await runAndroid([sub, ...rest].filter((a) => a !== undefined));
 } else {
   usage();
   process.exit(1);
@@ -504,6 +509,374 @@ async function runGateway(argv) {
         streams.delete(streamId);
         sock.end();
       }
+    };
+  };
+
+  const shutdown = () => {
+    stopping = true;
+    try {
+      current?.close(1000, "client exit");
+    } catch {}
+    setTimeout(() => process.exit(0), 500).unref();
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  connect();
+}
+
+async function runAndroid(argv) {
+  const { execFile, spawn } = await import("node:child_process");
+  const os = await import("node:os");
+  const ANDROID_PROTOCOL = "tallylamp-android.v1";
+  const FRAME_RPC = 0x01;
+  const FRAME_VIEWER = 0x02;
+  const SILENCE_MS = 65_000;
+  const MAX_COORD = 16_384;
+  const PACKAGE_RE = /^[a-zA-Z0-9._]{1,128}$/;
+  const KEYEVENTS = new Set([
+    "BACK", "HOME", "ENTER", "DEL", "TAB", "ESCAPE", "APP_SWITCH",
+    "DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT",
+    "WAKEUP", "SLEEP", "VOLUME_UP", "VOLUME_DOWN",
+  ]);
+
+  const androidToken = process.env.TALLYLAMP_ANDROID_TOKEN || "";
+  if (!androidToken) {
+    console.error("set TALLYLAMP_ANDROID_TOKEN to the token shown when the Android device was added in the dashboard");
+    process.exit(1);
+  }
+  if (typeof WebSocket !== "function") {
+    console.error(`this needs Node 22 or newer for its built-in WebSocket; this is ${process.version}`);
+    process.exit(1);
+  }
+
+  const adbBin = flag(argv, "--adb", process.env.TALLYLAMP_ADB || "adb");
+  const explicitSerial = flag(argv, "--serial", process.env.TALLYLAMP_ANDROID_SERIAL || null);
+
+  const execAdb = (args, opts = {}) =>
+    new Promise((resolve, reject) => {
+      execFile(
+        adbBin,
+        args,
+        { encoding: opts.binary ? "buffer" : "utf8", maxBuffer: opts.maxBuffer ?? 24 * 1024 * 1024, timeout: opts.timeout ?? 25_000 },
+        (err, stdout, stderr) => {
+          if (err) {
+            const detail = Buffer.isBuffer(stderr) ? stderr.toString("utf8").trim() : String(stderr || "").trim();
+            reject(new Error(detail || err.message));
+            return;
+          }
+          resolve(stdout);
+        },
+      );
+    });
+
+  async function resolveSerial() {
+    if (explicitSerial) return explicitSerial;
+    const out = String(await execAdb(["devices"]));
+    const devices = out
+      .split(/\r?\n/)
+      .slice(1)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("*"))
+      .map((line) => line.split(/\s+/))
+      .filter((parts) => parts.length >= 2 && parts[1] === "device")
+      .map((parts) => parts[0]);
+    if (devices.length === 1) return devices[0];
+    if (devices.length === 0) throw new Error("no online ADB devices found; connect a device or run `adb connect` first");
+    throw new Error(`multiple ADB devices found (${devices.join(", ")}); pass --serial SERIAL`);
+  }
+
+  async function adbArgs(serial, args) {
+    return serial ? ["-s", serial, ...args] : args;
+  }
+
+  async function probeDevice(serial) {
+    const getprop = async (key) => {
+      try {
+        return String(await execAdb(await adbArgs(serial, ["shell", "getprop", key]))).trim() || null;
+      } catch {
+        return null;
+      }
+    };
+    const [model, androidVersion, abi, sizeOut, densityOut] = await Promise.all([
+      getprop("ro.product.model"),
+      getprop("ro.build.version.release"),
+      getprop("ro.product.cpu.abi"),
+      execAdb(await adbArgs(serial, ["shell", "wm", "size"])).catch(() => ""),
+      execAdb(await adbArgs(serial, ["shell", "wm", "density"])).catch(() => ""),
+    ]);
+    let width = null;
+    let height = null;
+    const sizeMatches = [...String(sizeOut).matchAll(/(\d+)x(\d+)/g)];
+    if (sizeMatches.length) {
+      const last = sizeMatches[sizeMatches.length - 1];
+      width = Number(last[1]);
+      height = Number(last[2]);
+    }
+    let density = null;
+    const densityMatches = [...String(densityOut).matchAll(/(\d+)/g)];
+    if (densityMatches.length) density = Number(densityMatches[densityMatches.length - 1][1]);
+    return { serial, model, androidVersion, abi, width, height, density };
+  }
+
+  function shSingleQuote(str) {
+    return "'" + str.replace(/'/g, "'\\''") + "'";
+  }
+
+  function validateBridgeAction(msg) {
+    const intInRange = (v, min, max, name) => {
+      if (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max) {
+        throw new Error(`${name} must be an integer in [${min}, ${max}]`);
+      }
+      return v;
+    };
+    if (msg.action === "tap") {
+      return ["shell", "input", "tap", String(intInRange(msg.x, 0, MAX_COORD, "x")), String(intInRange(msg.y, 0, MAX_COORD, "y"))];
+    }
+    if (msg.action === "swipe") {
+      const dur = msg.durationMs === undefined ? 300 : intInRange(msg.durationMs, 50, 5000, "durationMs");
+      return [
+        "shell", "input", "swipe",
+        String(intInRange(msg.x1, 0, MAX_COORD, "x1")),
+        String(intInRange(msg.y1, 0, MAX_COORD, "y1")),
+        String(intInRange(msg.x2, 0, MAX_COORD, "x2")),
+        String(intInRange(msg.y2, 0, MAX_COORD, "y2")),
+        String(dur),
+      ];
+    }
+    if (msg.action === "text") {
+      if (typeof msg.text !== "string" || !msg.text || msg.text.length > 500 || /[\u0000-\u001f\u007f]/.test(msg.text)) {
+        throw new Error("invalid text payload");
+      }
+      const encoded = msg.text.replace(/ /g, "%s");
+      return ["shell", "input", "text", shSingleQuote(encoded)];
+    }
+    if (msg.action === "keyevent") {
+      if (typeof msg.keyevent !== "string" || !KEYEVENTS.has(msg.keyevent)) {
+        throw new Error("disallowed keyevent");
+      }
+      return ["shell", "input", "keyevent", `KEYCODE_${msg.keyevent}`];
+    }
+    if (msg.action === "open_url") {
+      if (typeof msg.url !== "string" || msg.url.length < 8 || msg.url.length > 2048 || /[\u0000-\u0020\u007f'"`\\<>]/.test(msg.url)) {
+        throw new Error("invalid url");
+      }
+      const parsed = new URL(msg.url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("url must be http(s)");
+      const args = ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shSingleQuote(msg.url)];
+      if (msg.package !== undefined) {
+        if (typeof msg.package !== "string" || !PACKAGE_RE.test(msg.package)) throw new Error("invalid package");
+        args.push("-p", msg.package);
+      }
+      return args;
+    }
+    if (msg.action === "open_app") {
+      if (typeof msg.package !== "string" || !PACKAGE_RE.test(msg.package)) throw new Error("invalid package");
+      return ["shell", "monkey", "-p", msg.package, "-c", "android.intent.category.LAUNCHER", "1"];
+    }
+    throw new Error(`unsupported action: ${String(msg.action)}`);
+  }
+
+  async function dumpUiTree(serial) {
+    let raw = "";
+    try {
+      raw = String(await execAdb(await adbArgs(serial, ["exec-out", "uiautomator", "dump", "/dev/tty"])));
+    } catch {
+      raw = "";
+    }
+    const start = raw.indexOf("<?xml");
+    const end = raw.lastIndexOf("</hierarchy>");
+    if (start >= 0 && end > start) {
+      return raw.slice(start, end + "</hierarchy>".length);
+    }
+    // Fallback for Android images where /dev/tty is not writable by uiautomator.
+    await execAdb(await adbArgs(serial, ["shell", "uiautomator", "dump", "/sdcard/tallylamp_window_dump.xml"]));
+    const fileXml = String(await execAdb(await adbArgs(serial, ["exec-out", "cat", "/sdcard/tallylamp_window_dump.xml"])));
+    await execAdb(await adbArgs(serial, ["shell", "rm", "-f", "/sdcard/tallylamp_window_dump.xml"])).catch(() => {});
+    const fsIdx = fileXml.indexOf("<?xml");
+    const feIdx = fileXml.lastIndexOf("</hierarchy>");
+    if (fsIdx >= 0 && feIdx > fsIdx) return fileXml.slice(fsIdx, feIdx + "</hierarchy>".length);
+    throw new Error("uiautomator dump did not return valid XML");
+  }
+
+  let activeSerial;
+  try {
+    activeSerial = await resolveSerial();
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+
+  if (process.platform === "darwin" && !argv.includes("--allow-sleep")) {
+    try {
+      spawn("caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore", detached: true }).unref();
+      console.error("keeping this Mac from idling to sleep while the Android bridge runs (--allow-sleep turns that off)");
+    } catch {
+      /* caffeinate unavailable */
+    }
+  }
+
+  const final = {
+    4401: "Tallylamp rejected this Android device token. Remove the device in the dashboard, add it again and run the new command.",
+    4403: "This Android device was removed in the Tallylamp dashboard.",
+    4409: "Another bridge connected with this Android device token, so this one stopped. Run one copy per device.",
+  };
+  const url = `${base.replace(/^http/, "ws")}/api/v1/android-devices/connect`;
+  let attempt = 0;
+  let stopping = false;
+  let current = null;
+
+  const connect = () => {
+    const ws = new WebSocket(url, [ANDROID_PROTOCOL, `tallylamp.token.${androidToken}`]);
+    current = ws;
+    ws.binaryType = "arraybuffer";
+    let openedAt = 0;
+    let lastHeard = Date.now();
+    let dims = { width: null, height: null };
+    let queue = Promise.resolve();
+    let viewerActive = false;
+    let viewerIntervalMs = 350;
+    let viewerSeq = 0;
+    let viewerAcked = 0;
+    let viewerTimer = null;
+
+    const enqueue = (fn) => {
+      const next = queue.then(fn, fn);
+      queue = next.catch(() => {});
+      return next;
+    };
+
+    const scheduleViewer = () => {
+      if (!viewerActive || ws.readyState !== WebSocket.OPEN) return;
+      if (viewerSeq - viewerAcked >= 2) {
+        viewerTimer = setTimeout(scheduleViewer, 100);
+        return;
+      }
+      viewerTimer = setTimeout(() => {
+        if (!viewerActive || ws.readyState !== WebSocket.OPEN) return;
+        enqueue(async () => {
+          if (!viewerActive || ws.readyState !== WebSocket.OPEN) return;
+          try {
+            const png = await execAdb(await adbArgs(activeSerial, ["exec-out", "screencap", "-p"]), { binary: true });
+            if (ws.readyState === WebSocket.OPEN && Buffer.isBuffer(png) && png.length > 0) {
+              viewerSeq += 1;
+              ws.send(encode(FRAME_VIEWER, viewerSeq, png));
+            }
+          } catch {
+            /* transient adb screencap error; next tick retries */
+          }
+        }).finally(() => {
+          if (viewerActive && ws.readyState === WebSocket.OPEN) scheduleViewer();
+        });
+      }, viewerIntervalMs);
+    };
+
+    const watchdog = setInterval(() => {
+      if (Date.now() - lastHeard > SILENCE_MS) ws.close(4000, "heartbeat lost");
+    }, 10_000);
+
+    ws.onopen = async () => {
+      openedAt = Date.now();
+      let info;
+      try {
+        info = await probeDevice(activeSerial);
+      } catch {
+        info = { serial: activeSerial, model: null, androidVersion: null, abi: null, width: null, height: null, density: null };
+      }
+      dims = { width: info.width, height: info.height };
+      console.error(`connected to ${base} for ADB device ${activeSerial}${info.model ? ` (${info.model})` : ""}. Ctrl-C to stop.`);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: "hello",
+          ...info,
+          bridgeVersion: `node ${process.version}`,
+          hostname: os.hostname(),
+        }));
+      }
+    };
+
+    ws.onerror = () => {
+      /* onclose follows */
+    };
+
+    ws.onclose = (e) => {
+      viewerActive = false;
+      clearTimeout(viewerTimer);
+      clearInterval(watchdog);
+      if (stopping) process.exit(0);
+      if (final[e.code]) {
+        console.error(final[e.code]);
+        process.exit(1);
+      }
+      if (openedAt && Date.now() - openedAt > 60_000) attempt = 0;
+      const delay = Math.min(60_000, 1000 * 2 ** attempt) * (0.5 + Math.random());
+      attempt = Math.min(attempt + 1, 6);
+      console.error(`${openedAt ? "disconnected" : "could not connect"}${e.reason ? ` (${e.reason})` : ""}. Trying again in ${Math.ceil(delay / 1000)}s.`);
+      setTimeout(connect, delay);
+    };
+
+    ws.onmessage = (ev) => {
+      lastHeard = Date.now();
+      if (typeof ev.data !== "string") return;
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (msg.type === "heartbeat") {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "pong" }));
+        return;
+      }
+      if (msg.type === "viewer") {
+        viewerActive = Boolean(msg.active);
+        if (typeof msg.minIntervalMs === "number" && msg.minIntervalMs >= 100) viewerIntervalMs = msg.minIntervalMs;
+        clearTimeout(viewerTimer);
+        if (viewerActive) scheduleViewer();
+        return;
+      }
+      if (msg.type === "viewer_ack") {
+        if (typeof msg.seq === "number" && msg.seq > viewerAcked) viewerAcked = msg.seq;
+        return;
+      }
+      if (msg.type !== "rpc") return;
+      const rpcId = Number(msg.id);
+      enqueue(async () => {
+        try {
+          if (msg.op === "screenshot") {
+            const png = await execAdb(await adbArgs(activeSerial, ["exec-out", "screencap", "-p"]), { binary: true });
+            if (!Buffer.isBuffer(png) || png.length < 24) throw new Error("adb screencap returned empty output");
+            // Read native PNG IHDR width/height directly (bytes 16..24) so dimensions stay exact after rotation.
+            if (png[0] === 0x89 && png[1] === 0x50 && png[2] === 0x4e && png[3] === 0x47) {
+              dims = { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+            }
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(encode(FRAME_RPC, rpcId, png));
+              ws.send(JSON.stringify({ type: "rpc_ok", id: rpcId, mimeType: "image/png", width: dims.width, height: dims.height }));
+            }
+            return;
+          }
+          if (msg.op === "ui_tree") {
+            const xml = await dumpUiTree(activeSerial);
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "rpc_ok", id: rpcId, xml, width: dims.width, height: dims.height }));
+            }
+            return;
+          }
+          if (msg.op === "action") {
+            const cmdArgs = validateBridgeAction(msg);
+            await execAdb(await adbArgs(activeSerial, cmdArgs));
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "rpc_ok", id: rpcId, ok: true, width: dims.width, height: dims.height }));
+            }
+            return;
+          }
+          throw new Error(`unknown rpc op: ${String(msg.op)}`);
+        } catch (err) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "rpc_err", id: rpcId, code: "device_unavailable", message: err.message || "adb command failed" }));
+          }
+        }
+      });
     };
   };
 

@@ -857,7 +857,8 @@ const state = {
   requests: [],
   workers: [],
   gateways: [],
-  data: Object.fromEntries(["status", "browsers", "agents", "seeds", "requests", "workers", "gateways"].map(name =>
+  androidDevices: [],
+  data: Object.fromEntries(["status", "browsers", "agents", "seeds", "requests", "workers", "gateways", "androidDevices"].map(name =>
     [name, { loading: false, error: "", loadedAt: null }])),
 };
 
@@ -950,6 +951,7 @@ const ICON_INBOX = '<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12
 const ICON_BOT = '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>';
 const ICON_LAYERS = '<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>';
 const ICON_SERVER = '<rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 6h.01"/><path d="M6 18h.01"/>';
+const ICON_PHONE = '<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>';
 const ICON_ROUTER = '<rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6.01 18H6"/><path d="M10.01 18H10"/><path d="M15 10v4"/><path d="M17.84 7.17a4 4 0 0 0-5.66 0"/><path d="M20.66 4.34a8 8 0 0 0-11.31 0"/>';
 const ICON_SHIELD = '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>';
 const ICON_SEARCH = '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>';
@@ -992,6 +994,7 @@ function route(p = location.pathname) {
   if (p.startsWith("/seeds")) return { name: "seeds" };
   if (p.startsWith("/workers")) return { name: "workers" };
   if (p.startsWith("/gateways")) return { name: "gateways" };
+  if (p.startsWith("/android")) return { name: "android" };
   if (p.startsWith("/settings")) return { name: "settings", section: p.split("/")[2] || "" };
   if (p.startsWith("/security")) return { name: "settings", section: "security" };
   if (p.startsWith("/login")) return { name: "login" };
@@ -1236,6 +1239,7 @@ const NAV_PAGES = [
 const NAV_INFRA = [
   ["/workers", "workers", "Workers", ICON_SERVER, "G W"],
   ["/gateways", "gateways", "Gateways", ICON_ROUTER],
+  ["/android", "android", "Android", ICON_PHONE],
 ];
 const NAV_SETTINGS = ["/settings", "settings", "Settings", ICON_GEAR, "G S"];
 
@@ -4594,6 +4598,257 @@ async function addGatewayUi() {
   });
 }
 
+
+async function androidView() {
+  const devices = state.androidDevices || [];
+  const subtitle = (d) => {
+    const specs = [d.model, d.androidVersion ? `Android ${d.androidVersion}` : null, d.width && d.height ? `${d.width}×${d.height}` : null].filter(Boolean).join(" · ");
+    if (d.online) return [specs || "Connected", d.remoteAddress ? `from ${d.remoteAddress}` : null].filter(Boolean).join(" · ");
+    if (d.lastSeenAt) return [specs, `Last seen ${ago(d.lastSeenAt)}`].filter(Boolean).join(" · ");
+    return "Never connected. Run its command on the device host.";
+  };
+  const card = (d) => {
+    const agents = d.agents || [];
+    const pill = !d.online
+      ? h("span", { class: "pill warn" }, h("span", { class: "pill-dot" }), "Offline")
+      : d.humanControlling
+        ? h("span", { class: "pill warn" }, h("span", { class: "pill-dot live" }), "In control")
+        : h("span", { class: "pill ok" }, h("span", { class: "pill-dot live" }), "Connected");
+    return h("article", { class: "ocard" },
+      h("div", { class: "ocard-h" },
+        h("span", { class: `tile${d.online ? " ok" : ""}`, "aria-hidden": "true" }, icon(ICON_PHONE)),
+        h("div", { class: "ocard-title" },
+          h("h2", {}, d.name),
+          h("div", { class: "sub" }, subtitle(d))),
+        pill),
+      h("div", { class: "ocard-foot" },
+        h("span", {}, agents.length ? `Agents: ${agents.map((a) => `${a.agentName} (${a.access})`).join(", ")}` : "No agents granted yet"),
+        h("div", { class: "ocard-actions" },
+          d.online ? h("button", { class: "btn sm", type: "button", onClick: () => act(() => openAndroidViewer(d, "watch")) }, "Watch") : null,
+          d.online ? h("button", { class: "btn sm primary", type: "button", onClick: () => act(() => openAndroidViewer(d, "control")) }, d.humanControlling ? "Open control" : "Take control") : null,
+          h("button", { class: "btn sm", type: "button", onClick: () => act(() => androidAgentsDialog(d)) }, "Agents"),
+          h("button", { class: "btn sm", type: "button", onClick: () => act(() => removeAndroidDeviceUi(d)) }, "Remove"))));
+  };
+  const loaded = Boolean(state.data.androidDevices.loadedAt);
+  layout([
+    h("div", { class: "top" },
+      h("div", {},
+        h("h1", {}, "Android"),
+        h("div", { class: "sub" }, "Redroid containers, AVDs, or USB Android phones bridged over an outbound connection with live view and human takeover.")),
+      loaded && !devices.length ? null
+        : h("button", { class: "btn primary", type: "button", disabled: !loaded, onClick: () => act(addAndroidDeviceUi) }, "Add device")),
+    dataNotice("androidDevices", "Android devices"),
+    devices.length
+      ? h("div", { class: "ogrid" }, ...devices.map(card))
+      : !loaded ? null
+        : emptyState("No Android devices yet", [
+            "Bridge a Redroid container, Android emulator, or USB phone without opening inbound ports. Agents only see devices you grant them access to, and you can take control any time for sign-ins or 2FA."],
+            h("button", { class: "btn primary", type: "button", onClick: () => act(addAndroidDeviceUi) }, "Add device"), ICON_PHONE),
+  ]);
+}
+
+async function addAndroidDeviceUi() {
+  let made = null;
+  const answers = await askFor("Add an Android device", [
+    { name: "name", label: "Device name", placeholder: "IG Pixel 7", required: true, maxLength: 60,
+      hint: "Shown in the dashboard and to agents granted access to this device." },
+  ], "Continue", async (values) => {
+    made = await api("/api/v1/android-devices", { method: "POST", body: { name: values.name } });
+  });
+  if (!answers || !made) return;
+  await loadDataset("androidDevices");
+  void androidView();
+  const id = made.device.id;
+  revealToken(`Connect ${made.device.name}`, made.token, {
+    command: made.command,
+    commandOnly: true,
+    commandLabel: "Run this on the host where ADB can reach the Android device (needs Node 22+ and adb):",
+    note: "Pass --serial SERIAL if multiple ADB devices are attached. It reconnects on its own; Ctrl-C stops it.",
+    wait: {
+      pending: `Waiting for ${made.device.name} to connect. This updates by itself.`,
+      check: async () => {
+        await loadDataset("androidDevices");
+        return (state.androidDevices || []).find((d) => d.id === id && d.online) || null;
+      },
+      done: (d) => [`${d.name} is connected`,
+        `${[d.model, d.width && d.height ? `${d.width}×${d.height}` : null].filter(Boolean).join(" · ") || "Ready"}. Use Agents on its card to grant an agent access.`],
+      onClose: () => { if (route().name === "android") void androidView(); },
+    },
+  });
+}
+
+async function removeAndroidDeviceUi(d) {
+  if (!(await confirmDialog({ title: `Remove ${d.name}?`, action: "Remove device", danger: true,
+    body: "Its bridge disconnects and its token stops working immediately." }))) return;
+  await api(`/api/v1/android-devices/${d.id}`, { method: "DELETE" });
+  flash(`${d.name} removed.`, true);
+  await loadDataset("androidDevices");
+  void androidView();
+}
+
+async function androidAgentsDialog(d) {
+  await Promise.all([loadDataset("agents"), loadDataset("androidDevices")]);
+  const fresh = (state.androidDevices || []).find((x) => x.id === d.id) || d;
+  const agents = state.agents || [];
+  const current = new Map((fresh.agents || []).map((a) => [a.agentId, a.access]));
+  openModal(`Agent access — ${fresh.name}`, (close) => {
+    const rows = agents.length
+      ? agents.map((ag) => {
+          const sel = h("select", {
+            "aria-label": `Access for ${ag.name}`,
+            onChange: () => act(async () => {
+              const val = sel.value;
+              if (val === "none") {
+                await api(`/api/v1/android-devices/${fresh.id}/agents/${ag.id}`, { method: "DELETE" });
+              } else {
+                await api(`/api/v1/android-devices/${fresh.id}/agents/${ag.id}`, { method: "PUT", body: { access: val } });
+              }
+              await loadDataset("androidDevices");
+              flash(`Updated ${ag.name} access.`, true);
+            }),
+          },
+          h("option", { value: "none", selected: !current.has(ag.id) }, "No access"),
+          h("option", { value: "read", selected: current.get(ag.id) === "read" }, "Read only"),
+          h("option", { value: "control", selected: current.get(ag.id) === "control" }, "Control"));
+          return h("div", { class: "android-agent-row" },
+            h("div", {}, h("strong", {}, ag.name), h("div", { class: "sub" }, ag.id)),
+            sel);
+        })
+      : [h("p", { class: "sub" }, "No agents exist yet. Create an agent first.")];
+    return [
+      h("h2", {}, `Agent access — ${fresh.name}`),
+      h("p", { class: "sub" }, "Choose which agents can see or control this Android device over MCP."),
+      h("div", { style: "margin-top:12px" }, ...rows),
+      h("div", { class: "row modal-foot" },
+        h("button", { class: "btn primary", type: "button", onClick: () => close() }, "Done")),
+    ];
+  }, () => { if (route().name === "android") void androidView(); });
+}
+
+async function openAndroidViewer(device, mode) {
+  let leaseToken = null;
+  let heartbeat = null;
+  let ws = null;
+  let released = false;
+  let nativeW = device.width || 1080;
+  let nativeH = device.height || 2400;
+
+  if (mode === "control") {
+    const ctrl = await api(`/api/v1/android-devices/${device.id}/control`, { method: "POST" });
+    leaseToken = ctrl.control?.leaseToken || null;
+  }
+  const ticketRes = await api(`/api/v1/android-devices/${device.id}/viewer-ticket`, { method: "POST", body: { mode } });
+  const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${wsProto}//${location.host}/api/v1/android-devices/${device.id}/view?ticket=${encodeURIComponent(ticketRes.ticket)}`;
+
+  const release = async () => {
+    clearInterval(heartbeat);
+    heartbeat = null;
+    try { ws?.close(); } catch {}
+    ws = null;
+    if (mode === "control" && !released) {
+      released = true;
+      await api(`/api/v1/android-devices/${device.id}/control`, { method: "DELETE" }).catch(() => {});
+      await loadDataset("androidDevices");
+    }
+  };
+
+  if (mode === "control" && leaseToken) {
+    heartbeat = setInterval(() => {
+      void api(`/api/v1/android-devices/${device.id}/control/heartbeat`, { method: "POST", body: { leaseToken } }).catch(() => {});
+    }, 30_000);
+  }
+
+  openModal(`${device.name} — ${mode === "control" ? "Control" : "Watch"}`, (close) => {
+    const statusEl = h("div", { class: "sub" }, "Connecting to device stream…");
+    const img = h("img", { class: "android-frame", alt: `Live screen of ${device.name}`, draggable: "false" });
+    const stage = h("div", { class: `android-stage${mode === "control" ? " control" : ""}` }, img);
+    const sendAction = (payload) => {
+      if (mode !== "control" || !ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: "action", ...payload }));
+    };
+
+    if (mode === "control") {
+      let down = null;
+      const toNative = (ev) => {
+        const rect = img.getBoundingClientRect();
+        if (!rect.width || !rect.height) return null;
+        const x = Math.max(0, Math.min(nativeW - 1, Math.round(((ev.clientX - rect.left) / rect.width) * nativeW)));
+        const y = Math.max(0, Math.min(nativeH - 1, Math.round(((ev.clientY - rect.top) / rect.height) * nativeH)));
+        return { x, y, t: performance.now(), cx: ev.clientX, cy: ev.clientY };
+      };
+      img.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        img.setPointerCapture?.(ev.pointerId);
+        down = toNative(ev);
+      });
+      img.addEventListener("pointerup", (ev) => {
+        if (!down) return;
+        const up = toNative(ev);
+        const start = down;
+        down = null;
+        if (!up) return;
+        const dist = Math.hypot(up.cx - start.cx, up.cy - start.cy);
+        if (dist < 14) {
+          sendAction({ action: "tap", x: up.x, y: up.y });
+        } else {
+          const durationMs = Math.max(80, Math.min(1500, Math.round(up.t - start.t) || 300));
+          sendAction({ action: "swipe", x1: start.x, y1: start.y, x2: up.x, y2: up.y, durationMs });
+        }
+      });
+    }
+
+    const textInput = mode === "control" ? h("input", { type: "text", placeholder: "Type text to send to device…" }) : null;
+    const sendText = () => {
+      if (!textInput || !textInput.value) return;
+      sendAction({ action: "text", text: textInput.value });
+      textInput.value = "";
+    };
+
+    ws = new WebSocket(wsUrl);
+    ws.onmessage = (ev) => {
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.type === "ready") {
+          if (m.width) nativeW = m.width;
+          if (m.height) nativeH = m.height;
+          statusEl.textContent = mode === "control"
+            ? `You hold control (${nativeW}×${nativeH}). Click to tap, drag to swipe. Agent actions pause until you return control.`
+            : `Watching (${nativeW}×${nativeH}). Read-only stream.`;
+        } else if (m.type === "frame") {
+          if (m.width) nativeW = m.width;
+          if (m.height) nativeH = m.height;
+          img.src = `data:${m.mimeType || "image/png"};base64,${m.data}`;
+        } else if (m.type === "error") {
+          statusEl.textContent = m.message || "Device viewer error";
+        }
+      } catch {}
+    };
+    ws.onclose = () => {
+      statusEl.textContent = "Stream closed.";
+    };
+
+    return [
+      h("h2", {}, `${device.name}`),
+      statusEl,
+      stage,
+      mode === "control" ? h("div", { class: "android-controls" },
+        h("button", { class: "btn sm", type: "button", onClick: () => sendAction({ action: "keyevent", keyevent: "BACK" }) }, "Back"),
+        h("button", { class: "btn sm", type: "button", onClick: () => sendAction({ action: "keyevent", keyevent: "HOME" }) }, "Home"),
+        h("button", { class: "btn sm", type: "button", onClick: () => sendAction({ action: "keyevent", keyevent: "APP_SWITCH" }) }, "Apps"),
+        h("button", { class: "btn sm", type: "button", onClick: () => sendAction({ action: "keyevent", keyevent: "ENTER" }) }, "Enter"),
+        h("button", { class: "btn sm", type: "button", onClick: () => sendAction({ action: "keyevent", keyevent: "DEL" }) }, "Backspace")) : null,
+      mode === "control" ? h("form", { class: "android-text-bar", onSubmit: (e) => { e.preventDefault(); sendText(); } },
+        textInput,
+        h("button", { class: "btn sm", type: "submit" }, "Send")) : null,
+      h("div", { class: "row modal-foot" },
+        h("button", { class: "btn primary", type: "button", onClick: () => close() }, mode === "control" ? "Return control" : "Close")),
+    ];
+  }, () => {
+    void release().then(() => { if (route().name === "android") void androidView(); });
+  }, { className: "android-viewer-modal" });
+}
+
 async function removeGatewayUi(g) {
   if (!(await confirmDialog({ title: `Remove ${g.name}?`, action: "Remove gateway", danger: true,
     body: "Its command stops on that computer, and its token stops working." }))) return;
@@ -5086,7 +5341,7 @@ async function logout() {
   }
 }
 
-const DATA_PATHS = Object.fromEntries(["status", "browsers", "agents", "seeds", "requests", "workers", "gateways"].map(name => [name, `/api/v1/${name}`]));
+const DATA_PATHS = { ...Object.fromEntries(["status", "browsers", "agents", "seeds", "requests", "workers", "gateways"].map(name => [name, `/api/v1/${name}`])), androidDevices: "/api/v1/android-devices" };
 const dataLoads = new Map();
 
 async function retryDataset(name) {
@@ -5098,12 +5353,13 @@ async function retryDataset(name) {
   else if (current === "seeds") void seedsView();
   else if (current === "workers") void workersView();
   else if (current === "gateways") void gatewaysView();
+  else if (current === "android") void androidView();
   else if (current === "settings") void settingsView();
   else if (current === "browser") detailMetadataRefresh?.();
 }
 
 function dataNotice(name, label, retry = () => retryDataset(name)) {
-  const data = state.data[name];
+  const data = (state.data[name] ??= { loading: false, error: "", loadedAt: null });
   if (data.loading && !data.loadedAt) return h("div", { class: "data-notice sub", role: "status" }, `Loading ${label}…`);
   if (!data.error) return null;
   return h("div", { class: "data-notice err", role: "alert" },
@@ -5125,10 +5381,10 @@ function loadDataset(name) {
   if (dataLoads.has(name)) return dataLoads.get(name);
   const data = state.data[name];
   data.loading = true;
-  const adminOnly = ["agents", "seeds", "workers", "gateways"].includes(name);
+  const adminOnly = ["agents", "seeds", "workers", "gateways", "androidDevices"].includes(name);
   const pending = (adminOnly && state.me?.type !== "admin" ? Promise.resolve({ [name]: [] }) : api(DATA_PATHS[name]))
     .then(value => {
-      state[name] = name === "status" ? value : value[name];
+      state[name] = name === "status" ? value : name === "androidDevices" ? (value.devices || []) : value[name];
       if (name === "agents") {
         state.permissions = value.permissions || [];
         state.defaultScopes = value.defaultScopes || [];
@@ -5312,7 +5568,7 @@ async function pairView(code) {
   );
 }
 
-const TITLES = { pair: "Link a browser", home: "Browsers", requests: "Requests", agents: "Agents", seeds: "Saved profiles", workers: "Workers", gateways: "Gateways", settings: "Settings", login: "Sign in" };
+const TITLES = { pair: "Link a browser", home: "Browsers", requests: "Requests", agents: "Agents", seeds: "Saved profiles", workers: "Workers", gateways: "Gateways", android: "Android", settings: "Settings", login: "Sign in" };
 
 let renderSeq = 0;
 
@@ -5365,6 +5621,7 @@ async function render() {
     else if (r.name === "seeds" && (!name || ["seeds", "browsers"].includes(name))) void seedsView();
     else if (r.name === "workers" && (!name || name === "workers")) void workersView();
     else if (r.name === "gateways" && (!name || name === "gateways")) void gatewaysView();
+    else if (r.name === "android" && (!name || ["androidDevices", "agents"].includes(name))) void androidView();
     // Only Security and Instance read /status; repainting Preferences on it would drop focus.
     else if (r.name === "settings" && (!name || (name === "status" && ["security", "instance"].includes(settingsSection())))) void settingsView();
   };
@@ -5427,6 +5684,7 @@ function startEvents() {
         if (route().name === "workers" && !document.querySelector(".modal")) void workersView();
         // A gateway connecting or dropping is what that page is for.
         if (route().name === "gateways" && !document.querySelector(".modal")) void gatewaysView();
+        if (route().name === "android" && !document.querySelector(".modal")) void androidView();
         const sitesPanel = document.getElementById("profile-sites");
         const current = sitesPanel && state.browsers.find(b => b.id === sitesPanel.dataset.browserId);
         if (current) sitesPanel.updateSites(current.signedInSites || []);

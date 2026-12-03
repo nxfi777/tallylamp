@@ -10,6 +10,8 @@ import { attachViewerUpgrade } from "../src/viewer.js";
 import { attachTunnelUpgrade } from "../src/tunnels.js";
 import { attachGatewayUpgrade, closeAllGateways } from "../src/gateways.js";
 import { attachLinkUpgrade, closeAllLinks } from "../src/linked.js";
+import { attachAndroidUpgrade, closeAllAndroidDevices } from "../src/android.js";
+import { attachAndroidViewerUpgrade } from "../src/android-viewer.js";
 import { createAgent } from "../src/auth.js";
 import { resetRateLimits } from "../src/rate-limit.js";
 
@@ -52,6 +54,8 @@ export async function startTestServer(opts?: {
   attachTunnelUpgrade(server);
   attachGatewayUpgrade(server);
   attachLinkUpgrade(server, browsers);
+  attachAndroidUpgrade(server);
+  attachAndroidViewerUpgrade(server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const addr = server.address();
   const port = typeof addr === "object" && addr ? addr.port : 0;
@@ -82,6 +86,7 @@ export async function startTestServer(opts?: {
       // before hanging up its fake extension would otherwise hold the process open.
       closeAllLinks();
       closeAllGateways();
+      closeAllAndroidDevices();
       await browsers.shutdown();
       await new Promise<void>((resolve) => {
         server.closeAllConnections?.();

@@ -407,6 +407,60 @@ CREATE TABLE IF NOT EXISTS guest_sessions (
   last_seen_at TEXT NOT NULL
 );
 
+-- An Android device (Redroid container, AVD, or USB phone) reached through an outbound
+-- WebSocket from tallylamp android. Admin-owned; agents need an explicit grant row.
+CREATE TABLE IF NOT EXISTS android_devices (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_by_type TEXT NOT NULL,
+  created_by_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  connected_at TEXT,
+  last_seen_at TEXT,
+  remote_address TEXT,
+  serial TEXT,
+  model TEXT,
+  android_version TEXT,
+  abi TEXT,
+  width INTEGER,
+  height INTEGER,
+  density INTEGER,
+  metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+-- Per-device agent allowlist (mirrors linked_access). Access is 'read' or 'control'.
+CREATE TABLE IF NOT EXISTS android_device_access (
+  device_id TEXT NOT NULL REFERENCES android_devices(id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  access TEXT NOT NULL DEFAULT 'control',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (device_id, agent_id)
+);
+
+-- Active control lease on an Android device (mirrors control_leases).
+CREATE TABLE IF NOT EXISTS android_control_leases (
+  device_id TEXT PRIMARY KEY REFERENCES android_devices(id) ON DELETE CASCADE,
+  controller_type TEXT NOT NULL,
+  controller_id TEXT NOT NULL,
+  lease_token TEXT NOT NULL,
+  acquired_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  forced INTEGER NOT NULL DEFAULT 0
+);
+
+-- Short-lived single-use viewer tickets for Android devices (mirrors viewer_tickets).
+CREATE TABLE IF NOT EXISTS android_viewer_tickets (
+  id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL REFERENCES android_devices(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  mode TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0
+);
+
 `;
 
 // Indexes run AFTER migrate(): an index on a column that only the migration adds would
@@ -429,6 +483,9 @@ CREATE INDEX IF NOT EXISTS idx_browser_site_access_browser ON browser_site_acces
 CREATE INDEX IF NOT EXISTS idx_seed_site_access_seed ON seed_site_access(seed_id);
 CREATE INDEX IF NOT EXISTS idx_guests_browser ON browser_guests(browser_id);
 CREATE INDEX IF NOT EXISTS idx_guest_sessions_guest ON guest_sessions(guest_id);
+CREATE INDEX IF NOT EXISTS idx_android_access_device ON android_device_access(device_id);
+CREATE INDEX IF NOT EXISTS idx_android_access_agent ON android_device_access(agent_id);
+CREATE INDEX IF NOT EXISTS idx_android_viewer_tickets_device ON android_viewer_tickets(device_id);
 `;
 
 export function getDb(): DatabaseSync {

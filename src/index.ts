@@ -13,6 +13,8 @@ import { attachViewerUpgrade } from "./viewer.js";
 import { attachTunnelUpgrade, closeAllTunnels, sweepTunnels } from "./tunnels.js";
 import { attachGatewayUpgrade, closeAllGateways, sweepGateways } from "./gateways.js";
 import { attachLinkUpgrade, closeAllLinks, sweepLinks } from "./linked.js";
+import { attachAndroidUpgrade, closeAllAndroidDevices, sweepAndroidDevices } from "./android.js";
+import { attachAndroidViewerUpgrade } from "./android-viewer.js";
 
 async function main(): Promise<void> {
   process.on("unhandledRejection", (reason) => {
@@ -65,6 +67,8 @@ async function main(): Promise<void> {
   attachTunnelUpgrade(server);
   attachGatewayUpgrade(server);
   attachLinkUpgrade(server, browsers);
+  attachAndroidUpgrade(server);
+  attachAndroidViewerUpgrade(server);
 
   const reap = setInterval(() => {
     pruneRateLimits();
@@ -94,6 +98,11 @@ async function main(): Promise<void> {
       sweepGuests();
     } catch (e) {
       log.warn("guest sweep failed", { error: (e as Error).message });
+    }
+    try {
+      sweepAndroidDevices();
+    } catch (e) {
+      log.warn("android sweep failed", { error: (e as Error).message });
     }
     void mcp.reapIdleSessions().then(() => browsers.reapIdle());
   }, 15_000);
@@ -129,6 +138,7 @@ async function main(): Promise<void> {
     // 1012: each gateway reconnects on its own once this instance is back.
     closeAllGateways();
     closeAllLinks();
+    closeAllAndroidDevices();
     await browsers.shutdown();
     process.exit(0);
   };
