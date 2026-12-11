@@ -15,6 +15,7 @@ import { rateLimit } from "./rate-limit.js";
 import { mountOauth, authorizationServerMetadata, mcpResource } from "./oauth.js";
 import { wwwAuthenticate } from "./http-util.js";
 import { audit } from "./audit.js";
+import { streamAgentDesktop } from "./desktop-stream.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dashboardDir = path.resolve(here, "../dashboard");
@@ -92,6 +93,37 @@ export function createApp(browsers: BrowserManager, mcp: McpHandler): express.Ex
     }
     mountOauth(app);
   }
+
+  // An agent's live view of its browser's display: tallylamp_desktop_screenshot as a stream.
+  // Same bearer token and audience as /mcp, and one call against its limit per stream.
+  app.get("/mcp/desktop-stream", (req, res, next) => {
+    try {
+      if (!originOk(req)) {
+        res.status(403).json({ error: "forbidden origin" });
+        return;
+      }
+      const token = parseBearer(req.header("authorization"));
+      if (!token) {
+        res.status(401).setHeader("WWW-Authenticate", wwwAuthenticate()).json({ error: "invalid_token" });
+        return;
+      }
+      let principal;
+      try {
+        principal = authenticateBearer(token, mcpResource());
+      } catch {
+        rateLimit(`mcp-authfail:${req.ip}`, 30, 15);
+        audit({ actorType: "anonymous", actorId: req.ip ?? "unknown", action: "auth.bearer_failed", detail: { path: "/mcp/desktop-stream" } });
+        res.status(401).setHeader("WWW-Authenticate", wwwAuthenticate("invalid_token")).json({ error: "invalid_token" });
+        return;
+      }
+      rateLimit(`mcp:${principal.id}`, 240, 60);
+      const id = typeof req.query.browserId === "string" ? req.query.browserId.trim() : "";
+      if (!id) throw Err.invalid("browserId is required");
+      streamAgentDesktop(browsers, principal, id, req, res, { fps: Number(req.query.fps) || undefined });
+    } catch (e) {
+      next(e);
+    }
+  });
 
   app.all(
     "/mcp",
