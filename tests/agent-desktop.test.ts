@@ -4,6 +4,8 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { spawn } from "node:child_process";
 import { agentDesktop, agentDesktopCommand, authorizeAgentDesktop } from "../src/agent-desktop.js";
+import { desktopCaptureRunning, stopDesktopCapture } from "../src/desktop-capture.js";
+import { allowedFfmpeg } from "../src/x11-remote.js";
 import { createAgent, updateAgent, DEFAULT_AGENT_SCOPES, type Principal } from "../src/auth.js";
 import type { BrowserManager } from "../src/browsers.js";
 import type { ChromeRuntime } from "../src/chrome.js";
@@ -75,17 +77,68 @@ describe("agent native access", () => {
     }) as unknown as typeof spawn;
     return { calls, spawnProcess };
   };
-  it("returns full-window image dimensions and bounds simultaneous native calls", async () => {
+  const jpeg = (n: number) => Buffer.from([255, 216, n, 255, 217]);
+  it("returns full-window image dimensions from a capture the call started", async () => {
+    stopDesktopCapture(id);
     const { calls, spawnProcess } = processes();
     const pending = agentDesktop(ctx.browsers, owner.agent, id, {}, true, spawnProcess);
-    await assert.rejects(agentDesktop(ctx.browsers, owner.agent, id, { action: "key", keys: ["Enter"] }, false, spawnProcess), /in progress/);
-    const jpeg = Buffer.from([255, 216, 1, 255, 217]);
-    calls[0].child.stdout.emit("data", jpeg);
+    assert.equal(calls[0].bin, "ffmpeg");
+    assert.ok(!calls[0].args.includes("-frames:v"), "a running capture, not a one-shot");
+    // Workers run ffmpeg only with arguments they allow, and production captures run there.
+    assert.equal(allowedFfmpeg(calls[0].args, rt.display!), true);
+    calls[0].child.stdout.emit("data", jpeg(1));
     const result = await pending;
-    assert.deepEqual(result.image, jpeg);
+    assert.deepEqual(result.image, jpeg(1));
     assert.equal(result.screenWidth, rt.screen.width);
     assert.equal(result.imageWidth, Math.min(1600, rt.screen.width));
+    assert.equal(calls[0].child.killed, false, "kept for the next screenshot");
+    stopDesktopCapture(id);
     assert.equal(calls[0].child.killed, true);
+  });
+  it("a running capture never answers with a frame grabbed before the call", async () => {
+    stopDesktopCapture(id);
+    const { calls, spawnProcess } = processes();
+    const first = agentDesktop(ctx.browsers, owner.agent, id, {}, true, spawnProcess);
+    calls[0].child.stdout.emit("data", jpeg(1));
+    await first;
+    const second = agentDesktop(ctx.browsers, owner.agent, id, {}, true, spawnProcess);
+    assert.equal(calls.length, 1, "no second ffmpeg");
+    // The next frame out may have been grabbed before this call; the one after was not.
+    calls[0].child.stdout.emit("data", jpeg(2));
+    calls[0].child.stdout.emit("data", jpeg(3));
+    assert.deepEqual((await second).image, jpeg(3));
+    stopDesktopCapture(id);
+  });
+  it("screenshots never block input; input still runs one operation at a time", async () => {
+    stopDesktopCapture(id);
+    const { calls, spawnProcess } = processes();
+    const shot = agentDesktop(ctx.browsers, owner.agent, id, {}, true, spawnProcess);
+    const typing = agentDesktop(ctx.browsers, owner.agent, id, { action: "key", keys: ["Enter"] }, false, spawnProcess);
+    await assert.rejects(agentDesktop(ctx.browsers, owner.agent, id, { action: "key", keys: ["Tab"] }, false, spawnProcess), /in progress/);
+    const xdotool = calls.find(c => c.bin === "xdotool")!;
+    xdotool.child.emit("close", 0);
+    await typing;
+    calls[0].child.stdout.emit("data", jpeg(1));
+    assert.deepEqual((await shot).image, jpeg(1));
+    stopDesktopCapture(id);
+  });
+  it("a capture that dies fails the waiting screenshot instead of hanging", async () => {
+    stopDesktopCapture(id);
+    const { calls, spawnProcess } = processes();
+    const pending = agentDesktop(ctx.browsers, owner.agent, id, {}, true, spawnProcess);
+    calls[0].child.emit("close", 1);
+    await assert.rejects(pending, /native operation failed/);
+    assert.equal(desktopCaptureRunning(id), false);
+  });
+  it("human takeover stops the capture, not just the waiting call", async () => {
+    stopDesktopCapture(id);
+    const { calls, spawnProcess } = processes();
+    const pending = agentDesktop(ctx.browsers, owner.agent, id, {}, true, spawnProcess);
+    ctx.browsers.acquireControl(id, "human", "admin", { force: true });
+    await assert.rejects(pending, /controlled by a human/);
+    assert.equal(calls[0].child.killed, true);
+    assert.equal(desktopCaptureRunning(id), false);
+    ctx.browsers.releaseControl(id);
   });
   it("human takeover kills in-flight typing and refuses subsequent native reads and writes", async () => {
     const { calls, spawnProcess } = processes();

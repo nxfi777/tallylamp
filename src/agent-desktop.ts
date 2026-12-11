@@ -7,10 +7,12 @@ import { config } from "./config.js";
 import { Err } from "./errors.js";
 import { hub } from "./events.js";
 import { audit } from "./audit.js";
-import { desktopInput, desktopKey, JpegFrames } from "./desktop-viewer.js";
+import { desktopFrame, stopDesktopCapture } from "./desktop-capture.js";
+import { desktopInput, desktopKey } from "./desktop-viewer.js";
 
 type Action = { action?: unknown; [key: string]: unknown };
 type Command = { args: string[]; release: string[] };
+/** Browsers with a native input operation running. Screenshots only read, so they never take it. */
 const busy = new Set<string>();
 
 /** Atomic actions only: agents cannot leave keys/buttons pressed across tool calls. */
@@ -77,16 +79,19 @@ export function authorizeAgentDesktop(browsers: BrowserManager, p: Principal, id
   return rt;
 }
 
-/** Short-lived processes, never a desktop WebSocket or a human viewer ticket. */
+/**
+ * Input runs as a short-lived xdotool; screenshots come from a capture shared while they are
+ * being asked for (desktop-capture.ts). Never a desktop WebSocket or a human viewer ticket.
+ */
 export async function agentDesktop(browsers: BrowserManager, principal: Principal, id: string, input: Action,
   screenshot: boolean, spawnProcess: typeof spawn = spawn): Promise<{ image?: Buffer; screenWidth: number; screenHeight: number; imageWidth?: number; imageHeight?: number }> {
   const rt = authorizeAgentDesktop(browsers, principal, id);
   // On a worker the display is there, and so are ffmpeg and xdotool (x11-remote.ts).
   if (rt.desktopSpawn) spawnProcess = rt.desktopSpawn;
   const command = screenshot ? null : agentDesktopCommand(input, rt.screen);
-  if (busy.has(id)) throw Err.browserUnavailable("another native browser operation is in progress; retry after it finishes");
+  if (!screenshot && busy.has(id)) throw Err.browserUnavailable("another native browser operation is in progress; retry after it finishes");
   const initialLease = browsers.controlState(id).leaseToken;
-  busy.add(id);
+  if (!screenshot) busy.add(id);
   const env = { PATH: process.env.PATH, DISPLAY: rt.display!, LANG: "C.UTF-8" };
   let child: ChildProcess | undefined;
   let abort: ((reason: Error) => void) | undefined;
@@ -94,7 +99,13 @@ export async function agentDesktop(browsers: BrowserManager, principal: Principa
     const current: ChromeRuntime = authorizeAgentDesktop(browsers, principal, id);
     if (current !== rt || browsers.controlState(id).leaseToken !== initialLease) throw Err.browserUnavailable("browser or control lease changed during the native operation");
   };
-  const onEvent = () => { try { check(); } catch (e) { abort?.(e as Error); } };
+  const onEvent = () => {
+    try { check(); } catch (e) {
+      // Whoever may no longer look must not leave a capture of the screen running.
+      if (screenshot) stopDesktopCapture(id);
+      abort?.(e as Error);
+    }
+  };
   hub.on(`browser:${id}`, onEvent);
   const guard = setInterval(onEvent, 50);
   guard.unref();
@@ -105,29 +116,34 @@ export async function agentDesktop(browsers: BrowserManager, principal: Principa
     check();
     const image = await new Promise<Buffer | undefined>((resolve, reject) => {
       let settled = false;
+      let cancelFrame: (() => void) | undefined;
       const finish = (error?: Error, frame?: Buffer) => {
         if (settled) return;
         settled = true; clearTimeout(timeout);
+        cancelFrame?.();
         child?.kill("SIGKILL");
         if (error) reject(error); else resolve(frame);
       };
       const timeout = setTimeout(() => finish(Err.browserUnavailable("native operation timed out; inspect the browser before retrying")), screenshot ? 10_000 : 3000);
       timeout.unref();
       abort = (error) => finish(error);
-      const args = screenshot ? ["-nostdin", "-loglevel", "error", "-threads", "1", "-filter_threads", "1", "-f", "x11grab", "-draw_mouse", "0",
-        "-video_size", `${rt.screen.width}x${rt.screen.height}`, "-i", `${rt.display}.0`, "-frames:v", "1", "-vf", "scale=w='min(1600,iw)':h=-2",
-        "-c:v", "mjpeg", "-threads", "1", "-q:v", "6", "-f", "image2pipe", "pipe:1"] : command!.args;
-      try { child = spawnProcess(screenshot ? "ffmpeg" : "xdotool", args, { env, stdio: ["ignore", screenshot ? "pipe" : "ignore", "ignore"] }); }
+      if (screenshot) {
+        let request: ReturnType<typeof desktopFrame>;
+        try { request = desktopFrame(id, rt, env, spawnProcess); }
+        catch { finish(Err.browserUnavailable("native operation could not start")); return; }
+        cancelFrame = request.cancel;
+        request.promise.then(
+          (frame) => { try { check(); finish(undefined, frame); } catch (e) { finish(e as Error); } },
+          (e) => finish(e as Error),
+        );
+        return;
+      }
+      try { child = spawnProcess("xdotool", command!.args, { env, stdio: ["ignore", "ignore", "ignore"] }); }
       catch { finish(Err.browserUnavailable("native operation could not start")); return; }
-      const frames = new JpegFrames();
-      if (screenshot) child.stdout!.on("data", (chunk: Buffer) => {
-        try { const frame = frames.push(chunk)[0]; if (frame) { check(); finish(undefined, Buffer.from(frame)); } }
-        catch (e) { finish(e as Error); }
-      });
-      child.on("error", () => finish(Err.browserUnavailable(`native operation could not start; check ${screenshot ? "ffmpeg" : "xdotool"} on the host`)));
+      child.on("error", () => finish(Err.browserUnavailable("native operation could not start; check xdotool on the host")));
       child.on("close", (code) => {
         if (settled) return;
-        try { check(); if (code !== 0 || screenshot) throw Err.browserUnavailable("native operation failed; inspect the browser before retrying"); finish(); }
+        try { check(); if (code !== 0) throw Err.browserUnavailable("native operation failed; inspect the browser before retrying"); finish(); }
         catch (e) { finish(e as Error); }
       });
     });
@@ -147,6 +163,6 @@ export async function agentDesktop(browsers: BrowserManager, principal: Principa
         const done = () => { clearTimeout(timeout); resolve(); };
         release.on("error", done); release.on("close", done);
       });
-    } finally { busy.delete(id); }
+    } finally { if (!screenshot) busy.delete(id); }
   }
 }
