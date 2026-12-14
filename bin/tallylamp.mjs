@@ -671,7 +671,10 @@ async function runAndroid(argv) {
     }
     if (msg.action === "open_app") {
       if (typeof msg.package !== "string" || !PACKAGE_RE.test(msg.package)) throw new Error("invalid package");
-      return ["shell", "monkey", "-p", msg.package, "-c", "android.intent.category.LAUNCHER", "1"];
+      // Starts the app the way a launcher tap does (MAIN/LAUNCHER, NEW_TASK | RESET_TASK_IF_NEEDED).
+      // Without --pct-syskeys 0, monkey refuses to run on devices with no physical keys, such as
+      // Redroid and most emulators ("** SYS_KEYS has no physical keys but with factor 2.0%.").
+      return ["shell", "monkey", "--pct-syskeys", "0", "-p", msg.package, "-c", "android.intent.category.LAUNCHER", "1"];
     }
     throw new Error(`unsupported action: ${String(msg.action)}`);
   }
@@ -864,7 +867,12 @@ async function runAndroid(argv) {
           }
           if (msg.op === "action") {
             const cmdArgs = validateBridgeAction(msg);
-            await execAdb(await adbArgs(activeSerial, cmdArgs));
+            const out = String(await execAdb(await adbArgs(activeSerial, cmdArgs)));
+            // monkey can exit 0 without starting anything (no launcher activity, an aborted run).
+            if (msg.action === "open_app" && !/Events injected: [1-9]/.test(out)) {
+              const last = out.trim().split("\n").filter(Boolean).pop();
+              throw new Error(`open_app did not start ${msg.package}: ${last || "monkey printed nothing"}`);
+            }
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: "rpc_ok", id: rpcId, ok: true, width: dims.width, height: dims.height }));
             }
