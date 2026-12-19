@@ -54,7 +54,7 @@ Then run `node tallylamp.mjs android --serial 127.0.0.1:5555` on the same host. 
   | `instagram_story` | `com.instagram.android` | `StoryShareHandlerActivity` | `READ_MEDIA_IMAGES`, `CAMERA`, `RECORD_AUDIO` (Instagram asks for camera and microphone once the editor opens; pre-granting skips the dialogs) |
   | `tiktok_share` | `com.zhiliaoapp.musically` | `SystemShareActivity` | `READ_MEDIA_IMAGES` |
 
-- `imageBase64`: a JPEG or PNG, at most 8 MB decoded. The server and the bridge both check the magic bytes (JPEG `FF D8 FF`, PNG `89 50 4E 47 0D 0A 1A 0A`).
+- `imageBase64`: a JPEG or PNG, at most 700 KB decoded (its base64 has to fit, with the rest of the MCP request, under the server's 1 MB JSON body limit; a 1080x1920 JPEG at quality 90 is about 250 KB). The server and the bridge both check the magic bytes (JPEG `FF D8 FF`, PNG `89 50 4E 47 0D 0A 1A 0A`).
 - The bridge writes a temp file on its own host, pushes it to `/sdcard/Pictures/tallylamp-share/tl-<16 hex>.<jpg|png>`, triggers a media scan, waits up to 6 s for the MediaStore row, runs `pm grant` for each permission and starts an `ACTION_SEND` intent for the `content://` URI. It deletes its temp file afterwards. If any step after the push fails, it removes the row and file and revokes the grants before returning the error.
 - The result includes `mediaId` (the MediaStore `_id`, digits) and `target`. The call can take up to 90 s; other calls to the same device wait behind it.
 

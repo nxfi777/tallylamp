@@ -572,7 +572,7 @@ export const LIFECYCLE_TOOLS: Tool[] = [
   {
     name: "tallylamp_android_action",
     description:
-      "Perform an atomic input or launch action on a connected Android device (tap, swipe, text, keyevent, open_url, open_app, share_media, cleanup_media). Requires control access and returns retryable human_controlling_device while a human holds control. tap accepts optional thenKeyevent (+ thenDelayMs, default 400) to press a key a fixed time after the tap in one device command. share_media takes target (instagram_story or tiktok_share) and imageBase64 (JPEG or PNG, at most 8 MB decoded), puts the picture in the device gallery, grants the target's permissions and opens its share screen; the result includes mediaId. cleanup_media takes the same target and the mediaId and revokes the grants (which kills the app's process) and deletes that picture; it only deletes pictures share_media made.",
+      "Perform an atomic input or launch action on a connected Android device (tap, swipe, text, keyevent, open_url, open_app, share_media, cleanup_media). Requires control access and returns retryable human_controlling_device while a human holds control. tap accepts optional thenKeyevent (+ thenDelayMs, default 400) to press a key a fixed time after the tap in one device command. share_media takes target (instagram_story or tiktok_share) and imageBase64 (JPEG or PNG, at most 700 KB decoded), puts the picture in the device gallery, grants the target's permissions and opens its share screen; the result includes mediaId. cleanup_media takes the same target and the mediaId and revokes the grants (which kills the app's process) and deletes that picture; it only deletes pictures share_media made.",
     inputSchema: {
       type: "object",
       required: ["deviceId", "action"],
@@ -594,7 +594,7 @@ export const LIFECYCLE_TOOLS: Tool[] = [
         thenKeyevent: { type: "string", enum: [...ANDROID_KEYEVENTS], description: "tap only: key to press after the tap, in the same device command." },
         thenDelayMs: { type: "integer", minimum: 0, maximum: 2000, description: "tap only: wait between the tap and thenKeyevent. Default 400." },
         target: { type: "string", enum: [...ANDROID_SHARE_TARGETS], description: "share_media and cleanup_media only." },
-        imageBase64: { type: "string", description: "share_media only: base64 JPEG or PNG, at most 8 MB decoded." },
+        imageBase64: { type: "string", description: "share_media only: base64 JPEG or PNG, at most 700 KB decoded." },
         mediaId: { type: "string", pattern: "^[0-9]{1,20}$", description: "cleanup_media only: the mediaId share_media returned." },
       },
     },

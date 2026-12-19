@@ -707,7 +707,7 @@ async function runAndroid(argv) {
   const SHARE_REL_PATH = "Pictures/tallylamp-share/";
   const MEDIA_URI = "content://media/external/images/media";
   const MEDIA_NAME_RE = /^tl-[0-9a-f]{16}\.(jpg|png)$/;
-  const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+  const MAX_IMAGE_BYTES = 700 * 1024; // same cap as the server's SHARE_MEDIA_MAX_BYTES
   const SHARE_DEADLINE_MS = 80_000;
   const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -718,10 +718,10 @@ async function runAndroid(argv) {
 
   const decodeShareImage = (b64) => {
     if (typeof b64 !== "string" || b64.length === 0 || b64.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
-      throw new Error("imageBase64 must be valid base64 of at most 8 MB");
+      throw new Error("imageBase64 must be valid base64 of at most 700 KB");
     }
     const buf = Buffer.from(b64, "base64");
-    if (buf.length > MAX_IMAGE_BYTES) throw new Error("image is larger than 8 MB");
+    if (buf.length > MAX_IMAGE_BYTES) throw new Error("image is larger than 700 KB");
     if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { buf, ext: "jpg", mime: "image/jpeg" };
     if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
       return { buf, ext: "png", mime: "image/png" };

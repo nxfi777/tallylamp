@@ -68,7 +68,9 @@ const KEYEVENT_SET: ReadonlySet<string> = new Set(ANDROID_KEYEVENTS);
 export const ANDROID_SHARE_TARGETS = ["instagram_story", "tiktok_share"] as const;
 export type AndroidShareTarget = (typeof ANDROID_SHARE_TARGETS)[number];
 const SHARE_TARGET_SET: ReadonlySet<string> = new Set(ANDROID_SHARE_TARGETS);
-export const SHARE_MEDIA_MAX_BYTES = 8 * 1024 * 1024;
+// 700 KB: the base64 of the largest picture, inside its MCP request, must stay under the server's 1 MB JSON body
+// limit (express.json in server.ts), which parses /mcp before the bearer check. A 1080x1920 JPEG at quality 90 is ~250 KB.
+export const SHARE_MEDIA_MAX_BYTES = 700 * 1024;
 const SHARE_MEDIA_RPC_TIMEOUT_MS = 90_000;
 const MEDIA_ID_RE = /^[0-9]{1,20}$/;
 
@@ -521,11 +523,11 @@ function requireShareTarget(val: unknown): AndroidShareTarget {
 
 function validateImageBase64(val: unknown): string {
   if (typeof val !== "string" || val.length === 0) throw Err.invalid("imageBase64 must be a non-empty base64 string");
-  if (val.length > Math.ceil(SHARE_MEDIA_MAX_BYTES / 3) * 4) throw Err.invalid("image is larger than 8 MB");
+  if (val.length > Math.ceil(SHARE_MEDIA_MAX_BYTES / 3) * 4) throw Err.invalid("image is larger than 700 KB");
   if (val.length % 4 !== 0) throw Err.invalid("imageBase64 must be valid base64");
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(val)) throw Err.invalid("imageBase64 must be valid base64");
   const decodedSize = (val.length / 4) * 3 - (val.endsWith("==") ? 2 : val.endsWith("=") ? 1 : 0);
-  if (decodedSize > SHARE_MEDIA_MAX_BYTES) throw Err.invalid("image is larger than 8 MB");
+  if (decodedSize > SHARE_MEDIA_MAX_BYTES) throw Err.invalid("image is larger than 700 KB");
   const head = Buffer.from(val.slice(0, 16), "base64");
   const isJpeg = head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
   const isPng =

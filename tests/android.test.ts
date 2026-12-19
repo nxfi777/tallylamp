@@ -198,10 +198,18 @@ describe("Android unit helpers", () => {
     bad({ action: "share_media", target: "instagram_story", imageBase64: "abc" }, /base64/);
     bad({ action: "share_media", target: "instagram_story", imageBase64: Buffer.from("GIF89a-not-allowed-here").toString("base64") }, /JPEG or PNG/);
     bad({ action: "share_media", target: "instagram_story", imageBase64: Buffer.from([0xff, 0xd8]).toString("base64") }, /JPEG or PNG/);
-    const big = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(8 * 1024 * 1024)]).toString("base64");
-    bad({ action: "share_media", target: "instagram_story", imageBase64: big }, /8 MB/);
-    const exact = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(8 * 1024 * 1024 - 3)]).toString("base64");
+    const big = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(700 * 1024)]).toString("base64");
+    bad({ action: "share_media", target: "instagram_story", imageBase64: big }, /700 KB/);
+    const exact = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(700 * 1024 - 3)]).toString("base64");
     assert.equal(validateAgentAndroidAction({ action: "share_media", target: "instagram_story", imageBase64: exact }).action, "share_media");
+    // The largest allowed picture must still fit through /mcp: server.ts parses JSON bodies with a 1 MB limit.
+    const request = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "tallylamp_android_action", arguments: { deviceId: "d".repeat(64), action: "share_media", target: "instagram_story", imageBase64: exact } },
+    });
+    assert.ok(Buffer.byteLength(request) < 1024 * 1024, `largest share_media request is ${Buffer.byteLength(request)} bytes`);
     bad({ action: "share_media", target: "com.evil.app", imageBase64: jpeg }, /target/);
     bad({ action: "share_media", imageBase64: jpeg }, /target/);
     bad({ action: "cleanup_media", target: "nope" }, /target/);
