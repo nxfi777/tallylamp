@@ -43,6 +43,7 @@ import { readPidLimit } from "./host-limits.js";
 import { LINKED_BRIDGE_THREADS } from "./linked-bridge.js";
 import {
   ANDROID_KEYEVENTS,
+  ANDROID_SHARE_TARGETS,
   androidAction,
   androidScreenshot,
   androidUiTree,
@@ -155,7 +156,7 @@ A browser whose kind is "linked" is a person's own browser, reached through the 
 
 The host may cap processes and threads for all browsers together. A browser with pinned: true is one the operator keeps room for; do not stop, delete or repurpose it unless asked. A browser with starred: true is one the operator marked as important; do not delete or repurpose it unless asked. If a start fails with fleet_full, the host is out of room: stop a browser you no longer need rather than retrying in a loop. If the error says the administrator can reset the browser's thread counts, tell the user; an agent cannot reset them. A browser whose status is "unhealthy" was found broken and is being restarted; wait a few seconds and call tallylamp_use_browser again. Notes starting with [tallylamp] on a tool result say what happened to your browser; tell the user when one says a browser was stopped or restarted. A browser whose worker field is set runs on another host. Drive it the same way: every tool works there, including upload_file, tunnels and the desktop tools. Only saving it as a saved profile and install_extension are refused there, with a message saying so; ask the user to move the browser to the main instance if the task needs that. A browser whose gateway field is set reaches the web through a computer of the operator's, so sites see that connection rather than this host's. When its gateway.online is false, every page in it fails to load (ERR_TUNNEL_CONNECTION_FAILED): tell the user to start that gateway instead of retrying. Only the operator can choose or change a browser's gateway.
 
-First-class Android devices are connected through tallylamp android (Redroid, AVD, or USB phone). Call tallylamp_list_android_devices to discover devices granted to this agent. Use tallylamp_android_screenshot (lossless native PNG) and tallylamp_android_ui_tree (parsed UI nodes with bounds) to inspect the screen, and tallylamp_android_action for tap, swipe, text, keyevent, open_url, or open_app. If an action returns human_controlling_device, stop automated input and retry once the human releases control; screenshots and UI-tree reads remain available during human control.
+First-class Android devices are connected through tallylamp android (Redroid, AVD, or USB phone). Call tallylamp_list_android_devices to discover devices granted to this agent. Use tallylamp_android_screenshot (lossless native PNG) and tallylamp_android_ui_tree (parsed UI nodes with bounds) to inspect the screen, and tallylamp_android_action for tap, swipe, text, keyevent, open_url, open_app, share_media (push a JPEG/PNG into Instagram's story or TikTok's share flow) or cleanup_media (revoke the grants and delete that picture afterwards). If an action returns human_controlling_device, stop automated input and retry once the human releases control; screenshots and UI-tree reads remain available during human control.
 
 For routine cleanup, use tallylamp_stop_browser rather than tallylamp_delete_browser to retain a persistent profile. Delete saved browser state only when the user explicitly asks to remove it. If a site needs human input, ask the user to take control of the named browser and wait for them to return control; never promise a CAPTCHA bypass.`;
 
@@ -571,14 +572,14 @@ export const LIFECYCLE_TOOLS: Tool[] = [
   {
     name: "tallylamp_android_action",
     description:
-      "Perform an atomic input or launch action on a connected Android device (tap, swipe, text, keyevent, open_url, open_app). Requires control access and returns retryable human_controlling_device while a human holds control.",
+      "Perform an atomic input or launch action on a connected Android device (tap, swipe, text, keyevent, open_url, open_app, share_media, cleanup_media). Requires control access and returns retryable human_controlling_device while a human holds control. tap accepts optional thenKeyevent (+ thenDelayMs, default 400) to press a key a fixed time after the tap in one device command. share_media takes target (instagram_story or tiktok_share) and imageBase64 (JPEG or PNG, at most 8 MB decoded), puts the picture in the device gallery, grants the target's permissions and opens its share screen; the result includes mediaId. cleanup_media takes the same target and the mediaId and revokes the grants (which kills the app's process) and deletes that picture; it only deletes pictures share_media made.",
     inputSchema: {
       type: "object",
       required: ["deviceId", "action"],
       additionalProperties: false,
       properties: {
         deviceId: { type: "string", minLength: 1, description: "Target Android device ID from tallylamp_list_android_devices." },
-        action: { type: "string", enum: ["tap", "swipe", "text", "keyevent", "open_url", "open_app"] },
+        action: { type: "string", enum: ["tap", "swipe", "text", "keyevent", "open_url", "open_app", "share_media", "cleanup_media"] },
         x: { type: "integer", minimum: 0 },
         y: { type: "integer", minimum: 0 },
         x1: { type: "integer", minimum: 0 },
@@ -590,6 +591,11 @@ export const LIFECYCLE_TOOLS: Tool[] = [
         keyevent: { type: "string", enum: [...ANDROID_KEYEVENTS] },
         url: { type: "string", minLength: 8, maxLength: 2048 },
         package: { type: "string", pattern: "^[a-zA-Z0-9._]{1,128}$" },
+        thenKeyevent: { type: "string", enum: [...ANDROID_KEYEVENTS], description: "tap only: key to press after the tap, in the same device command." },
+        thenDelayMs: { type: "integer", minimum: 0, maximum: 2000, description: "tap only: wait between the tap and thenKeyevent. Default 400." },
+        target: { type: "string", enum: [...ANDROID_SHARE_TARGETS], description: "share_media and cleanup_media only." },
+        imageBase64: { type: "string", description: "share_media only: base64 JPEG or PNG, at most 8 MB decoded." },
+        mediaId: { type: "string", pattern: "^[0-9]{1,20}$", description: "cleanup_media only: the mediaId share_media returned." },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: true },
