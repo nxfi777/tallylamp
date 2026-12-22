@@ -1,6 +1,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -19,6 +19,7 @@ import {
   androidIsConnected,
   parseUiAutomatorXml,
   validateAndroidAction,
+  validateAgentAndroidAction,
 } from "../src/android.js";
 
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../bin/tallylamp.mjs");
@@ -181,6 +182,62 @@ describe("Android unit helpers", () => {
 
     const interactive = parseUiAutomatorXml(xml, true);
     assert.equal(interactive.length, 14); // 13 clickable (0, 50, ..., 600) + 1 with text (index 10)
+  });
+
+  it("validates share_media, cleanup_media and the tap then* options (agent path only)", () => {
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(40)]).toString("base64");
+    const png = makeFakePng(10, 10).toString("base64");
+    assert.deepEqual(validateAgentAndroidAction({ action: "share_media", target: "instagram_story", imageBase64: jpeg }), {
+      action: "share_media",
+      target: "instagram_story",
+      imageBase64: jpeg,
+    });
+    assert.equal(validateAgentAndroidAction({ action: "share_media", target: "tiktok_share", imageBase64: png }).action, "share_media");
+    const bad = (input: Record<string, unknown>, re: RegExp) => assert.throws(() => validateAgentAndroidAction(input), re);
+    bad({ action: "share_media", target: "instagram_story", imageBase64: "not base64!!" }, /base64/);
+    bad({ action: "share_media", target: "instagram_story", imageBase64: "abc" }, /base64/);
+    bad({ action: "share_media", target: "instagram_story", imageBase64: Buffer.from("GIF89a-not-allowed-here").toString("base64") }, /JPEG or PNG/);
+    bad({ action: "share_media", target: "instagram_story", imageBase64: Buffer.from([0xff, 0xd8]).toString("base64") }, /JPEG or PNG/);
+    const big = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(700 * 1024)]).toString("base64");
+    bad({ action: "share_media", target: "instagram_story", imageBase64: big }, /700 KB/);
+    const exact = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(700 * 1024 - 3)]).toString("base64");
+    assert.equal(validateAgentAndroidAction({ action: "share_media", target: "instagram_story", imageBase64: exact }).action, "share_media");
+    // The largest allowed picture must still fit through /mcp: server.ts parses JSON bodies with a 1 MB limit.
+    const request = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "tallylamp_android_action", arguments: { deviceId: "d".repeat(64), action: "share_media", target: "instagram_story", imageBase64: exact } },
+    });
+    assert.ok(Buffer.byteLength(request) < 1024 * 1024, `largest share_media request is ${Buffer.byteLength(request)} bytes`);
+    bad({ action: "share_media", target: "com.evil.app", imageBase64: jpeg }, /target/);
+    bad({ action: "share_media", imageBase64: jpeg }, /target/);
+    bad({ action: "cleanup_media", target: "nope" }, /target/);
+    bad({ action: "cleanup_media", target: "instagram_story", mediaId: "12; rm -rf /" }, /digits/);
+    bad({ action: "cleanup_media", target: "instagram_story", mediaId: 12 }, /digits/);
+    assert.deepEqual(validateAgentAndroidAction({ action: "cleanup_media", target: "instagram_story", mediaId: "1000000089" }), {
+      action: "cleanup_media",
+      target: "instagram_story",
+      mediaId: "1000000089",
+    });
+    assert.deepEqual(validateAgentAndroidAction({ action: "cleanup_media", target: "tiktok_share" }), { action: "cleanup_media", target: "tiktok_share" });
+
+    assert.deepEqual(validateAgentAndroidAction({ action: "tap", x: 5, y: 6, thenKeyevent: "HOME" }), {
+      action: "tap", x: 5, y: 6, thenKeyevent: "HOME", thenDelayMs: 400,
+    });
+    assert.equal((validateAgentAndroidAction({ action: "tap", x: 5, y: 6, thenKeyevent: "HOME", thenDelayMs: 0 }) as { thenDelayMs: number }).thenDelayMs, 0);
+    bad({ action: "tap", x: 5, y: 6, thenKeyevent: "POWER" }, /thenKeyevent/);
+    bad({ action: "tap", x: 5, y: 6, thenKeyevent: "HOME", thenDelayMs: 2001 }, /thenDelayMs/);
+    bad({ action: "tap", x: 5, y: 6, thenKeyevent: "HOME", thenDelayMs: -1 }, /thenDelayMs/);
+    bad({ action: "tap", x: 5, y: 6, thenKeyevent: "HOME", thenDelayMs: 1.5 }, /thenDelayMs/);
+    bad({ action: "tap", x: 5, y: 6, thenDelayMs: 100 }, /requires thenKeyevent/);
+
+    // The human viewer path never sees any of it.
+    assert.throws(() => validateAndroidAction({ action: "share_media", target: "instagram_story", imageBase64: jpeg }), /action must be one of/);
+    assert.throws(() => validateAndroidAction({ action: "cleanup_media", target: "instagram_story" }), /action must be one of/);
+    assert.throws(() => validateAndroidAction({ action: "tap", x: 1, y: 1, thenKeyevent: "HOME" }), /viewer/);
+    assert.throws(() => validateAndroidAction({ action: "tap", x: 1, y: 1, thenDelayMs: 100 }), /viewer/);
+    assert.deepEqual(validateAndroidAction({ action: "tap", x: 1, y: 1 }), { action: "tap", x: 1, y: 1 });
   });
 
   it("validates actions strictly and accepts query-string URLs with package", () => {
@@ -483,5 +540,242 @@ if (rest[0] === "devices") {
       child?.kill("SIGTERM");
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  describe("share_media / cleanup_media / tap-then-key through the real bridge CLI", () => {
+    const MOCK = (logFile: string, stateFile: string, tmp: string) => `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+const rest = args[0] === "-s" ? args.slice(2) : args;
+const stateFile = ${JSON.stringify(stateFile)};
+const read = () => { try { return JSON.parse(fs.readFileSync(stateFile, "utf8")); } catch { return { files: {}, next: 1000000089 }; } };
+const write = (st) => fs.writeFileSync(stateFile, JSON.stringify(st));
+const st = read();
+const nameIn = (s) => (String(s).match(/tl-[0-9a-f]{16}\\.(?:jpg|png)/) || [])[0];
+const row = (id, name, rel) => "Row: 0 _id=" + id + ", _display_name=" + name + ", relative_path=" + rel + "\\n";
+if (rest[0] === "devices") process.stdout.write("List of devices attached\\n127.0.0.1:5555\\tdevice\\n");
+else if (rest[0] === "shell" && rest[1] === "getprop") process.stdout.write("x\\n");
+else if (rest[0] === "shell" && rest[1] === "wm") process.stdout.write(rest[2] === "size" ? "Physical size: 720x1520\\n" : "Physical density: 320\\n");
+else if (rest[0] === "push") {
+  const name = nameIn(rest[2]);
+  fs.copyFileSync(rest[1], ${JSON.stringify(tmp)} + "/pushed-" + name);
+  st.files[name] = { id: null }; write(st);
+} else if (rest[0] === "shell" && rest[1] === "am" && rest[2] === "broadcast") {
+  const name = nameIn(rest[rest.length - 1]);
+  if (st.files[name]) { st.files[name].id = String(st.next++); write(st); }
+  process.stdout.write("Broadcast completed: result=0\\n");
+} else if (rest[0] === "shell" && rest[1] === "content" && rest[2] === "query") {
+  const where = rest[rest.indexOf("--where") + 1];
+  const m = /^_id=(\\d+)$/.exec(where);
+  if (m) {
+    if (st.foreign && st.foreign.id === m[1]) process.stdout.write(row(st.foreign.id, st.foreign.name, st.foreign.rel));
+    else {
+      const n = Object.keys(st.files).find((k) => st.files[k].id === m[1]);
+      process.stdout.write(n ? row(m[1], n, "Pictures/tallylamp-share/") : "No result found.\\n");
+    }
+  } else {
+    const n = nameIn(where);
+    process.stdout.write(n && st.files[n] && st.files[n].id ? row(st.files[n].id, n, "Pictures/tallylamp-share/") : "No result found.\\n");
+  }
+} else if (rest[0] === "shell" && rest[1] === "pm" && rest[2] === "grant") {
+  if (st.failGrant) process.stdout.write("Exception occurred while executing 'grant':\\njava.lang.SecurityException\\n");
+} else if (rest[0] === "shell" && rest[1] === "pm" && rest[2] === "revoke") {
+  process.stdout.write("Exception occurred while executing 'revoke': permission not granted\\n");
+} else if (rest[0] === "shell" && rest[1] === "am" && rest[2] === "start") {
+  process.stdout.write(st.failAm ? "Error: Activity class {x/y} does not exist.\\n" : "Starting: Intent { act=android.intent.action.SEND }\\n");
+} else if (rest[0] === "shell" && rest[1] === "rm") {
+  const name = nameIn(rest[3]); if (name) delete st.files[name]; write(st);
+}
+`;
+
+    type Harness = {
+      call: (args: Record<string, unknown>) => Promise<{ isError?: boolean; content: Array<{ text?: string }> }>;
+      log: () => string[][];
+      state: () => { files: Record<string, unknown> };
+      setState: (patch: Record<string, unknown>) => void;
+      tmp: string;
+    };
+
+    async function withBridge(fn: (h: Harness) => Promise<void>) {
+      const tmp = mkdtempSync(path.join(os.tmpdir(), "tallylamp-share-mock-"));
+      const logFile = path.join(tmp, "adb.log");
+      const stateFile = path.join(tmp, "state.json");
+      const mockAdb = path.join(tmp, "adb");
+      writeFileSync(mockAdb, MOCK(logFile, stateFile, tmp));
+      chmodSync(mockAdb, 0o755);
+      const created = await admin("/android-devices", "POST", { name: `Share ${Math.random()}` });
+      const { device, token } = created.body as { device: { id: string }; token: string };
+      const agent = createAgent({ name: "Share Agent" });
+      await admin(`/android-devices/${device.id}/agents/${agent.agent.id}`, "PUT", { access: "control" });
+      let child: ChildProcess | undefined;
+      try {
+        child = spawn(process.execPath, [cli, "android", "--allow-sleep", "--adb", mockAdb], {
+          env: { ...process.env, TALLYLAMP_URL: ctx.url, TALLYLAMP_ANDROID_TOKEN: token },
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        await until(() => androidIsConnected(device.id), "CLI bridge connected");
+        const init = await mcp("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "share-test", version: "1" } }, agent.token);
+        const headers = { "MCP-Session-Id": init.headers.get("mcp-session-id")! };
+        const readState = () => (existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { files: {}, next: 1000000089 });
+        await fn({
+          call: async (args) =>
+            rpcResult((await mcp("tools/call", { name: "tallylamp_android_action", arguments: { deviceId: device.id, ...args } }, agent.token, headers)).body) as never,
+          log: () =>
+            readFileSync(logFile, "utf8")
+              .trim()
+              .split("\n")
+              .map((l) => JSON.parse(l) as string[])
+              .filter((a) => !a.includes("getprop") && !a.includes("wm") && !a.includes("devices")),
+          state: readState,
+          setState: (patch) => writeFileSync(stateFile, JSON.stringify({ ...readState(), ...patch })),
+          tmp,
+        });
+      } finally {
+        child?.kill("SIGTERM");
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+
+    const S = ["-s", "127.0.0.1:5555"];
+    const MEDIA = "content://media/external/images/media";
+    const DIR = "/sdcard/Pictures/tallylamp-share";
+    const IG_PERMS = ["android.permission.READ_MEDIA_IMAGES", "android.permission.CAMERA", "android.permission.RECORD_AUDIO"];
+    const flatten = (h: Harness) => h.log().map((a) => a.slice(2).join(" "));
+
+    it("tap with thenKeyevent runs one device shell command", async () => {
+      await withBridge(async (h) => {
+        assert.ok(!(await h.call({ action: "tap", x: 360, y: 1200, thenKeyevent: "HOME" })).isError);
+        assert.ok(!(await h.call({ action: "tap", x: 1, y: 2, thenKeyevent: "BACK", thenDelayMs: 0 })).isError);
+        assert.ok(!(await h.call({ action: "tap", x: 3, y: 4 })).isError);
+        assert.deepEqual(h.log(), [
+          [...S, "shell", "input tap 360 1200; sleep 0.4; input keyevent KEYCODE_HOME"],
+          [...S, "shell", "input tap 1 2; sleep 0; input keyevent KEYCODE_BACK"],
+          [...S, "shell", "input", "tap", "3", "4"],
+        ]);
+      });
+    });
+
+    it("text turns spaces into %s and keeps < and / inside single quotes", async () => {
+      await withBridge(async (h) => {
+        assert.ok(!(await h.call({ action: "text", text: "come hang <3" })).isError);
+        assert.ok(!(await h.call({ action: "text", text: "https://twitch.tv/moapika" })).isError);
+        assert.deepEqual(h.log(), [
+          [...S, "shell", "input", "text", "'come%shang%s<3'"],
+          [...S, "shell", "input", "text", "'https://twitch.tv/moapika'"],
+        ]);
+      });
+    });
+
+    it("share_media pushes, scans, grants and starts the share activity; cleanup_media undoes it", async () => {
+      await withBridge(async (h) => {
+        const img = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("jpeg-bytes")]);
+        const r = await h.call({ action: "share_media", target: "instagram_story", imageBase64: img.toString("base64") });
+        assert.ok(!r.isError, JSON.stringify(r));
+        const out = JSON.parse(r.content[0].text!);
+        assert.equal(out.target, "instagram_story");
+        assert.match(out.mediaId, /^[0-9]+$/);
+        const log = h.log();
+        const name = (log[1][log[1].length - 1].match(/tl-[0-9a-f]{16}\.jpg/) ?? [])[0];
+        assert.ok(name, JSON.stringify(log[1]));
+        assert.deepEqual(log[0], [...S, "shell", "mkdir", "-p", DIR]);
+        assert.deepEqual([log[1][2], log[1][4]], ["push", `${DIR}/${name}`]);
+        assert.deepEqual(log.slice(2), [
+          [...S, "shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", `file://${DIR}/${name}`],
+          [...S, "shell", "content", "query", "--uri", MEDIA, "--projection", "_id:_display_name:relative_path", "--where", `'_display_name='\\''${name}'\\'''`],
+          ...IG_PERMS.map((p) => [...S, "shell", "pm", "grant", "com.instagram.android", p]),
+          [...S, "shell", "am", "start", "-a", "android.intent.action.SEND", "-t", "image/jpeg", "--eu", "android.intent.extra.STREAM", `${MEDIA}/${out.mediaId}`, "-n", "com.instagram.android/com.instagram.share.handleractivity.StoryShareHandlerActivity"],
+        ]);
+        // the caller's bytes were pushed, and the bridge's own temp file is gone
+        assert.deepEqual(readFileSync(path.join(h.tmp, `pushed-${name}`)), img);
+        assert.ok(!existsSync(log[1][3]), "bridge temp file should be deleted");
+
+        const before = h.log().length;
+        const c = await h.call({ action: "cleanup_media", target: "instagram_story", mediaId: out.mediaId });
+        assert.ok(!c.isError, JSON.stringify(c));
+        assert.equal(JSON.parse(c.content[0].text!).mediaId, out.mediaId);
+        assert.deepEqual(h.log().slice(before), [
+          [...S, "shell", "content", "query", "--uri", MEDIA, "--projection", "_id:_display_name:relative_path", "--where", `_id=${out.mediaId}`],
+          ...IG_PERMS.map((p) => [...S, "shell", "pm", "revoke", "com.instagram.android", p]),
+          [...S, "shell", "content", "delete", "--uri", `${MEDIA}/${out.mediaId}`],
+          [...S, "shell", "rm", "-f", `${DIR}/${name}`],
+        ]);
+      });
+    });
+
+    it("share_media to TikTok uses a PNG mime, its own component and one permission", async () => {
+      await withBridge(async (h) => {
+        const r = await h.call({ action: "share_media", target: "tiktok_share", imageBase64: makeFakePng(8, 8).toString("base64") });
+        assert.ok(!r.isError, JSON.stringify(r));
+        const flat = flatten(h);
+        assert.ok(flat.some((l) => /^push .* \/sdcard\/Pictures\/tallylamp-share\/tl-[0-9a-f]{16}\.png$/.test(l)));
+        assert.equal(flat.filter((l) => l.includes("pm grant")).length, 1);
+        assert.ok(flat.includes("shell pm grant com.zhiliaoapp.musically android.permission.READ_MEDIA_IMAGES"));
+        assert.ok(flat.some((l) => l.includes("-t image/png") && l.endsWith("-n com.zhiliaoapp.musically/com.ss.android.ugc.aweme.share.SystemShareActivity")));
+      });
+    });
+
+    it("share_media removes the picture and the grants when am start fails", async () => {
+      await withBridge(async (h) => {
+        h.setState({ failAm: true });
+        const r = await h.call({ action: "share_media", target: "instagram_story", imageBase64: Buffer.from([0xff, 0xd8, 0xff, 1, 2, 3]).toString("base64") });
+        assert.equal(r.isError, true);
+        assert.match(JSON.stringify(r), /am start failed/);
+        const flat = flatten(h);
+        const after = flat.slice(flat.findIndex((l) => l.startsWith("shell am start")) + 1);
+        assert.equal(after.filter((l) => l.startsWith("shell pm revoke com.instagram.android")).length, 3);
+        assert.ok(after.some((l) => l.startsWith(`shell content delete --uri ${MEDIA}/`)));
+        assert.ok(after.some((l) => /^shell rm -f \/sdcard\/Pictures\/tallylamp-share\/tl-[0-9a-f]{16}\.jpg$/.test(l)));
+        assert.deepEqual(h.state().files, {});
+      });
+    });
+
+    it("share_media fails and cleans up when a permission grant errors", async () => {
+      await withBridge(async (h) => {
+        h.setState({ failGrant: true });
+        const r = await h.call({ action: "share_media", target: "tiktok_share", imageBase64: Buffer.from([0xff, 0xd8, 0xff, 1]).toString("base64") });
+        assert.equal(r.isError, true);
+        assert.match(JSON.stringify(r), /pm grant/);
+        const flat = flatten(h);
+        assert.ok(!flat.some((l) => l.startsWith("shell am start")));
+        assert.ok(flat.some((l) => l.startsWith("shell pm revoke com.zhiliaoapp.musically")));
+        assert.deepEqual(h.state().files, {});
+      });
+    });
+
+    it("cleanup_media refuses a row that is not ours and changes nothing", async () => {
+      await withBridge(async (h) => {
+        for (const [id, name, rel] of [
+          ["77", "IMG_0001.jpg", "DCIM/Camera/"],
+          ["78", "tl-0123456789abcdef.jpg", "DCIM/Camera/"],
+          ["79", "tl-0123456789abcdef.jpg.evil", "Pictures/tallylamp-share/"],
+        ]) {
+          h.setState({ foreign: { id, name, rel } });
+          const r = await h.call({ action: "cleanup_media", target: "instagram_story", mediaId: id });
+          assert.equal(r.isError, true);
+          assert.match(JSON.stringify(r), /refusing to delete/);
+        }
+        const flat = flatten(h);
+        assert.equal(flat.filter((l) => l.startsWith("shell content query")).length, 3);
+        assert.ok(!flat.some((l) => /pm revoke|content delete|rm -f/.test(l)));
+      });
+    });
+
+    it("cleanup_media without mediaId only revokes", async () => {
+      await withBridge(async (h) => {
+        const r = await h.call({ action: "cleanup_media", target: "tiktok_share" });
+        assert.ok(!r.isError, JSON.stringify(r));
+        assert.deepEqual(h.log(), [[...S, "shell", "pm", "revoke", "com.zhiliaoapp.musically", "android.permission.READ_MEDIA_IMAGES"]]);
+      });
+    });
+
+    it("rejects bad share requests before anything reaches adb", async () => {
+      await withBridge(async (h) => {
+        const gif = await h.call({ action: "share_media", target: "instagram_story", imageBase64: Buffer.from("GIF89a....").toString("base64") });
+        assert.equal(gif.isError, true);
+        assert.equal((await h.call({ action: "cleanup_media", target: "instagram_story", mediaId: "1; id" })).isError, true);
+        assert.deepEqual(h.log(), []);
+      });
+    });
   });
 });

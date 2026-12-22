@@ -64,6 +64,16 @@ export const ANDROID_KEYEVENTS = [
 export type AndroidKeyevent = (typeof ANDROID_KEYEVENTS)[number];
 const KEYEVENT_SET: ReadonlySet<string> = new Set(ANDROID_KEYEVENTS);
 
+/** Fixed share targets. The bridge holds the package, component and permissions; callers only pick a name. */
+export const ANDROID_SHARE_TARGETS = ["instagram_story", "tiktok_share"] as const;
+export type AndroidShareTarget = (typeof ANDROID_SHARE_TARGETS)[number];
+const SHARE_TARGET_SET: ReadonlySet<string> = new Set(ANDROID_SHARE_TARGETS);
+// 700 KB: the base64 of the largest picture, inside its MCP request, must stay under the server's 1 MB JSON body
+// limit (express.json in server.ts), which parses /mcp before the bearer check. A 1080x1920 JPEG at quality 90 is ~250 KB.
+export const SHARE_MEDIA_MAX_BYTES = 700 * 1024;
+const SHARE_MEDIA_RPC_TIMEOUT_MS = 90_000;
+const MEDIA_ID_RE = /^[0-9]{1,20}$/;
+
 export type AndroidAccess = "read" | "control";
 
 export type AndroidDeviceRow = {
@@ -118,12 +128,14 @@ export type AndroidUiNode = {
 };
 
 export type ValidatedAndroidAction =
-  | { action: "tap"; x: number; y: number }
+  | { action: "tap"; x: number; y: number; thenKeyevent?: AndroidKeyevent; thenDelayMs?: number }
   | { action: "swipe"; x1: number; y1: number; x2: number; y2: number; durationMs: number }
   | { action: "text"; text: string }
   | { action: "keyevent"; keyevent: AndroidKeyevent }
   | { action: "open_url"; url: string; package?: string }
-  | { action: "open_app"; package: string };
+  | { action: "open_app"; package: string }
+  | { action: "share_media"; target: AndroidShareTarget; imageBase64: string }
+  | { action: "cleanup_media"; target: AndroidShareTarget; mediaId?: string };
 
 export type ViewerFrame = {
   seq: number;
@@ -489,10 +501,58 @@ function requireCoord(val: unknown, field: string): number {
   return val;
 }
 
+/**
+ * Viewer-safe validation: the human viewer gets the basic input actions only. share_media,
+ * cleanup_media and the tap then* options are agent-only (see validateAgentAndroidAction).
+ */
 export function validateAndroidAction(input: Record<string, unknown>): ValidatedAndroidAction {
+  return validateAction(input, false);
+}
+
+/** Full validation for agent calls through the MCP tool. */
+export function validateAgentAndroidAction(input: Record<string, unknown>): ValidatedAndroidAction {
+  return validateAction(input, true);
+}
+
+function requireShareTarget(val: unknown): AndroidShareTarget {
+  if (typeof val !== "string" || !SHARE_TARGET_SET.has(val)) {
+    throw Err.invalid(`target must be one of: ${ANDROID_SHARE_TARGETS.join(", ")}`);
+  }
+  return val as AndroidShareTarget;
+}
+
+function validateImageBase64(val: unknown): string {
+  if (typeof val !== "string" || val.length === 0) throw Err.invalid("imageBase64 must be a non-empty base64 string");
+  if (val.length > Math.ceil(SHARE_MEDIA_MAX_BYTES / 3) * 4) throw Err.invalid("image is larger than 700 KB");
+  if (val.length % 4 !== 0) throw Err.invalid("imageBase64 must be valid base64");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(val)) throw Err.invalid("imageBase64 must be valid base64");
+  const decodedSize = (val.length / 4) * 3 - (val.endsWith("==") ? 2 : val.endsWith("=") ? 1 : 0);
+  if (decodedSize > SHARE_MEDIA_MAX_BYTES) throw Err.invalid("image is larger than 700 KB");
+  const head = Buffer.from(val.slice(0, 16), "base64");
+  const isJpeg = head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+  const isPng =
+    head.length >= 8 &&
+    head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (!isJpeg && !isPng) throw Err.invalid("image must be a JPEG or PNG (magic bytes did not match)");
+  return val;
+}
+
+function validateAction(input: Record<string, unknown>, agent: boolean): ValidatedAndroidAction {
   const action = input.action;
   if (action === "tap") {
-    return { action: "tap", x: requireCoord(input.x, "x"), y: requireCoord(input.y, "y") };
+    const x = requireCoord(input.x, "x");
+    const y = requireCoord(input.y, "y");
+    if (input.thenKeyevent === undefined && input.thenDelayMs === undefined) return { action: "tap", x, y };
+    if (!agent) throw Err.invalid("thenKeyevent and thenDelayMs are not available from the viewer");
+    if (input.thenKeyevent === undefined) throw Err.invalid("thenDelayMs requires thenKeyevent");
+    if (typeof input.thenKeyevent !== "string" || !KEYEVENT_SET.has(input.thenKeyevent)) {
+      throw Err.invalid(`thenKeyevent must be one of: ${ANDROID_KEYEVENTS.join(", ")}`);
+    }
+    const thenDelayMs = input.thenDelayMs === undefined ? 400 : input.thenDelayMs;
+    if (typeof thenDelayMs !== "number" || !Number.isInteger(thenDelayMs) || thenDelayMs < 0 || thenDelayMs > 2000) {
+      throw Err.invalid("thenDelayMs must be an integer between 0 and 2000");
+    }
+    return { action: "tap", x, y, thenKeyevent: input.thenKeyevent as AndroidKeyevent, thenDelayMs };
   }
   if (action === "swipe") {
     const durationMs = input.durationMs === undefined ? 300 : input.durationMs;
@@ -554,7 +614,22 @@ export function validateAndroidAction(input: Record<string, unknown>): Validated
     }
     return { action: "open_app", package: input.package };
   }
-  throw Err.invalid('action must be one of "tap", "swipe", "text", "keyevent", "open_url", "open_app"');
+  if (agent && action === "share_media") {
+    return { action: "share_media", target: requireShareTarget(input.target), imageBase64: validateImageBase64(input.imageBase64) };
+  }
+  if (agent && action === "cleanup_media") {
+    const target = requireShareTarget(input.target);
+    if (input.mediaId === undefined) return { action: "cleanup_media", target };
+    if (typeof input.mediaId !== "string" || !MEDIA_ID_RE.test(input.mediaId)) {
+      throw Err.invalid("mediaId must be digits only");
+    }
+    return { action: "cleanup_media", target, mediaId: input.mediaId };
+  }
+  throw Err.invalid(
+    agent
+      ? 'action must be one of "tap", "swipe", "text", "keyevent", "open_url", "open_app", "share_media", "cleanup_media"'
+      : 'action must be one of "tap", "swipe", "text", "keyevent", "open_url", "open_app"',
+  );
 }
 
 class AndroidConnection {
@@ -727,7 +802,7 @@ class AndroidConnection {
     }
   }
 
-  rpc(payload: Record<string, unknown>, expectsBinary = false): Promise<{ meta: Record<string, unknown>; binary?: Buffer }> {
+  rpc(payload: Record<string, unknown>, expectsBinary = false, timeoutMs = RPC_TIMEOUT_MS): Promise<{ meta: Record<string, unknown>; binary?: Buffer }> {
     if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(Err.deviceUnavailable("android device bridge is not connected"));
     }
@@ -736,9 +811,9 @@ class AndroidConnection {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) {
-          reject(Err.deviceRpcTimeout("android device did not answer within 30 seconds"));
+          reject(Err.deviceRpcTimeout(`android device did not answer within ${Math.round(timeoutMs / 1000)} seconds`));
         }
-      }, RPC_TIMEOUT_MS);
+      }, timeoutMs);
       timer.unref();
       this.pending.set(id, { expectsBinary, resolve, reject, timer });
       try {
@@ -888,15 +963,33 @@ export async function androidAction(
   principal: Principal,
   deviceId: string,
   input: Record<string, unknown>,
-): Promise<{ deviceId: string; performed: ValidatedAndroidAction["action"]; width: number | null; height: number | null }> {
+): Promise<{
+  deviceId: string;
+  performed: ValidatedAndroidAction["action"];
+  width: number | null;
+  height: number | null;
+  target?: AndroidShareTarget;
+  mediaId?: string;
+}> {
   const { row, access } = authorizeAndroidDevice(principal, deviceId);
   if (access !== "control") {
     throw Err.grantLevel("this agent only has read access to this android device; control access is required");
   }
   assertAndroidNotHumanControlled(row.id);
-  const validated = validateAndroidAction(input);
+  const validated = validateAgentAndroidAction(input);
   const conn = requireConnection(row.id);
-  const { meta } = await conn.rpc({ op: "action", ...validated }, false);
+  const { meta } = await conn.rpc(
+    { op: "action", ...validated },
+    false,
+    validated.action === "share_media" ? SHARE_MEDIA_RPC_TIMEOUT_MS : RPC_TIMEOUT_MS,
+  );
+  let mediaId: string | undefined;
+  if (validated.action === "share_media") {
+    if (typeof meta.mediaId !== "string" || !MEDIA_ID_RE.test(meta.mediaId)) {
+      throw Err.deviceUnavailable("android bridge did not return a mediaId; it may be too old for share_media");
+    }
+    mediaId = meta.mediaId;
+  }
   const updated = rowById(row.id);
   const width = typeof meta.width === "number" ? meta.width : (updated?.width ?? null);
   const height = typeof meta.height === "number" ? meta.height : (updated?.height ?? null);
@@ -907,7 +1000,14 @@ export async function androidAction(
     targetType: "android_device",
     targetId: row.id,
   });
-  return { deviceId: row.id, performed: validated.action, width, height };
+  return {
+    deviceId: row.id,
+    performed: validated.action,
+    width,
+    height,
+    ...(validated.action === "share_media" || validated.action === "cleanup_media" ? { target: validated.target } : {}),
+    ...(mediaId ? { mediaId } : validated.action === "cleanup_media" && validated.mediaId ? { mediaId: validated.mediaId } : {}),
+  };
 }
 
 /** Human-initiated action from the dashboard viewer while holding the control lease. */

@@ -527,6 +527,9 @@ async function runGateway(argv) {
 async function runAndroid(argv) {
   const { execFile, spawn } = await import("node:child_process");
   const os = await import("node:os");
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { join: pathJoin } = await import("node:path");
+  const { randomBytes } = await import("node:crypto");
   const ANDROID_PROTOCOL = "tallylamp-android.v1";
   const FRAME_RPC = 0x01;
   const FRAME_VIEWER = 0x02;
@@ -630,7 +633,13 @@ async function runAndroid(argv) {
       return v;
     };
     if (msg.action === "tap") {
-      return ["shell", "input", "tap", String(intInRange(msg.x, 0, MAX_COORD, "x")), String(intInRange(msg.y, 0, MAX_COORD, "y"))];
+      const x = String(intInRange(msg.x, 0, MAX_COORD, "x"));
+      const y = String(intInRange(msg.y, 0, MAX_COORD, "y"));
+      if (msg.thenKeyevent === undefined && msg.thenDelayMs === undefined) return ["shell", "input", "tap", x, y];
+      if (typeof msg.thenKeyevent !== "string" || !KEYEVENTS.has(msg.thenKeyevent)) throw new Error("disallowed thenKeyevent");
+      const delayMs = msg.thenDelayMs === undefined ? 400 : intInRange(msg.thenDelayMs, 0, 2000, "thenDelayMs");
+      // One device shell command so the key lands a fixed time after the tap (two RPCs are too slow).
+      return ["shell", `input tap ${x} ${y}; sleep ${delayMs / 1000}; input keyevent KEYCODE_${msg.thenKeyevent}`];
     }
     if (msg.action === "swipe") {
       const dur = msg.durationMs === undefined ? 300 : intInRange(msg.durationMs, 50, 5000, "durationMs");
@@ -677,6 +686,148 @@ async function runAndroid(argv) {
       return ["shell", "monkey", "--pct-syskeys", "0", "-p", msg.package, "-c", "android.intent.category.LAUNCHER", "1"];
     }
     throw new Error(`unsupported action: ${String(msg.action)}`);
+  }
+
+  // ---- share_media / cleanup_media -------------------------------------------------------------
+  // Every value interpolated into a device shell string below is generated here (hex names, digits,
+  // fixed strings from SHARE_TARGETS). Nothing the caller sends is ever spliced into a command.
+  const SHARE_TARGETS = {
+    instagram_story: {
+      pkg: "com.instagram.android",
+      component: "com.instagram.android/com.instagram.share.handleractivity.StoryShareHandlerActivity",
+      perms: ["android.permission.READ_MEDIA_IMAGES", "android.permission.CAMERA", "android.permission.RECORD_AUDIO"],
+    },
+    tiktok_share: {
+      pkg: "com.zhiliaoapp.musically",
+      component: "com.zhiliaoapp.musically/com.ss.android.ugc.aweme.share.SystemShareActivity",
+      perms: ["android.permission.READ_MEDIA_IMAGES"],
+    },
+  };
+  const SHARE_DIR = "/sdcard/Pictures/tallylamp-share";
+  const SHARE_REL_PATH = "Pictures/tallylamp-share/";
+  const MEDIA_URI = "content://media/external/images/media";
+  const MEDIA_NAME_RE = /^tl-[0-9a-f]{16}\.(jpg|png)$/;
+  const MAX_IMAGE_BYTES = 700 * 1024; // same cap as the server's SHARE_MEDIA_MAX_BYTES
+  const SHARE_DEADLINE_MS = 80_000;
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const shareTarget = (name) => {
+    if (typeof name !== "string" || !Object.hasOwn(SHARE_TARGETS, name)) throw new Error("unknown share target");
+    return SHARE_TARGETS[name];
+  };
+
+  const decodeShareImage = (b64) => {
+    if (typeof b64 !== "string" || b64.length === 0 || b64.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+      throw new Error("imageBase64 must be valid base64 of at most 700 KB");
+    }
+    const buf = Buffer.from(b64, "base64");
+    if (buf.length > MAX_IMAGE_BYTES) throw new Error("image is larger than 700 KB");
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { buf, ext: "jpg", mime: "image/jpeg" };
+    if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+      return { buf, ext: "png", mime: "image/png" };
+    }
+    throw new Error("image must be a JPEG or PNG");
+  };
+
+  const adbShellOut = async (args, opts) => String(await execAdb(await adbArgs(activeSerial, args), opts));
+
+  const parseMediaRows = (out) =>
+    [...String(out).matchAll(/_id=(\d+), _display_name=([^,\r\n]*), relative_path=([^\r\n]*)/g)].map((m) => ({
+      id: m[1],
+      name: m[2].trim(),
+      relPath: m[3].trim(),
+    }));
+
+  const queryMediaRows = async (where) =>
+    parseMediaRows(
+      await adbShellOut(["shell", "content", "query", "--uri", MEDIA_URI, "--projection", "_id:_display_name:relative_path", "--where", where], { timeout: 10_000 }),
+    );
+
+  const revokeShareGrants = async (target) => {
+    for (const perm of target.perms) {
+      // A permission that was never granted fails; that is fine here.
+      await adbShellOut(["shell", "pm", "revoke", target.pkg, perm], { timeout: 10_000 }).catch(() => {});
+    }
+  };
+
+  async function shareMedia(msg) {
+    const target = shareTarget(msg.target);
+    const { buf, ext, mime } = decodeShareImage(msg.imageBase64);
+    const name = `tl-${randomBytes(8).toString("hex")}.${ext}`;
+    const devicePath = `${SHARE_DIR}/${name}`;
+    const started = Date.now();
+    const step = (label) => {
+      if (Date.now() - started > SHARE_DEADLINE_MS) throw new Error(`share_media timed out before ${label}`);
+    };
+    const dir = await mkdtemp(pathJoin(os.tmpdir(), "tallylamp-share-"));
+    const local = pathJoin(dir, name);
+    let mediaId = null;
+    let pushed = false;
+    let granted = false;
+    try {
+      await writeFile(local, buf, { mode: 0o600 });
+      await adbShellOut(["shell", "mkdir", "-p", SHARE_DIR], { timeout: 10_000 });
+      step("push");
+      pushed = true;
+      await adbShellOut(["push", local, devicePath], { timeout: 30_000 });
+      await adbShellOut(["shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", `file://${devicePath}`], { timeout: 10_000 });
+      const deadline = Date.now() + 6_000;
+      for (;;) {
+        step("media lookup");
+        const rows = await queryMediaRows(shSingleQuote(`_display_name='${name}'`));
+        const row = rows.find((r) => r.name === name && r.relPath === SHARE_REL_PATH);
+        if (row) {
+          mediaId = row.id;
+          break;
+        }
+        if (Date.now() >= deadline) throw new Error("the picture did not appear in MediaStore within 6 s");
+        await delay(500);
+      }
+      granted = true;
+      for (const perm of target.perms) {
+        step("grant");
+        const out = await adbShellOut(["shell", "pm", "grant", target.pkg, perm], { timeout: 10_000 });
+        if (/Exception|Error/i.test(out)) throw new Error(`pm grant ${perm} failed: ${out.trim().split("\n")[0]}`);
+      }
+      step("am start");
+      const amOut = await adbShellOut(
+        ["shell", "am", "start", "-a", "android.intent.action.SEND", "-t", mime, "--eu", "android.intent.extra.STREAM", `${MEDIA_URI}/${mediaId}`, "-n", target.component],
+        { timeout: 15_000 },
+      );
+      if (/Error|Exception/i.test(amOut)) throw new Error(`am start failed: ${amOut.trim().split("\n").filter(Boolean).pop()}`);
+      return { mediaId, target: msg.target };
+    } catch (err) {
+      // No orphaned picture and no leftover grants.
+      if (granted) await revokeShareGrants(target);
+      if (mediaId) await adbShellOut(["shell", "content", "delete", "--uri", `${MEDIA_URI}/${mediaId}`], { timeout: 10_000 }).catch(() => {});
+      if (!mediaId && pushed) {
+        await adbShellOut(["shell", "content", "delete", "--uri", MEDIA_URI, "--where", shSingleQuote(`_display_name='${name}'`)], { timeout: 10_000 }).catch(() => {});
+      }
+      if (pushed) await adbShellOut(["shell", "rm", "-f", devicePath], { timeout: 10_000 }).catch(() => {});
+      throw err;
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async function cleanupMedia(msg) {
+    const target = shareTarget(msg.target);
+    let row = null;
+    if (msg.mediaId !== undefined) {
+      if (typeof msg.mediaId !== "string" || !/^[0-9]{1,20}$/.test(msg.mediaId)) throw new Error("mediaId must be digits only");
+      // Confirm the row is one of ours before touching anything.
+      const rows = await queryMediaRows(`_id=${msg.mediaId}`);
+      row = rows.find((r) => r.id === msg.mediaId) || null;
+      if (row && (row.relPath !== SHARE_REL_PATH || !MEDIA_NAME_RE.test(row.name))) {
+        throw new Error(`refusing to delete media ${msg.mediaId}: it is not a picture made by share_media`);
+      }
+    }
+    await revokeShareGrants(target);
+    if (row) {
+      await adbShellOut(["shell", "content", "delete", "--uri", `${MEDIA_URI}/${row.id}`], { timeout: 10_000 });
+      await adbShellOut(["shell", "rm", "-f", `${SHARE_DIR}/${row.name}`], { timeout: 10_000 });
+    }
+    return { target: msg.target, ...(msg.mediaId !== undefined ? { mediaId: msg.mediaId, deleted: Boolean(row) } : {}) };
   }
 
   async function dumpUiTree(serial) {
@@ -862,6 +1013,13 @@ async function runAndroid(argv) {
             const xml = await dumpUiTree(activeSerial);
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: "rpc_ok", id: rpcId, xml, width: dims.width, height: dims.height }));
+            }
+            return;
+          }
+          if (msg.op === "action" && (msg.action === "share_media" || msg.action === "cleanup_media")) {
+            const result = msg.action === "share_media" ? await shareMedia(msg) : await cleanupMedia(msg);
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "rpc_ok", id: rpcId, ok: true, ...result, width: dims.width, height: dims.height }));
             }
             return;
           }
