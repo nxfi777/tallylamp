@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import type { spawn } from "node:child_process";
 import { agentDesktop, agentDesktopCommand, authorizeAgentDesktop } from "../src/agent-desktop.js";
 import { desktopCaptureRunning, stopDesktopCapture } from "../src/desktop-capture.js";
-import { allowedFfmpeg } from "../src/x11-remote.js";
+import { allowedFfmpeg, allowedXdotool } from "../src/x11-remote.js";
 import { createAgent, updateAgent, DEFAULT_AGENT_SCOPES, type Principal } from "../src/auth.js";
 import type { BrowserManager } from "../src/browsers.js";
 import type { ChromeRuntime } from "../src/chrome.js";
@@ -27,6 +27,15 @@ describe("atomic native input", () => {
     assert.deepEqual(agentDesktopCommand({ action: "type", text: "--window 1; $(bad)" }, size).args,
       ["type", "--clearmodifiers", "--delay", "0", "--", "--window 1; $(bad)"]);
     assert.equal(agentDesktopCommand({ action: "openExtensions" }, size).args.at(-1), "chrome://extensions/\n");
+  });
+
+  it("only makes a double click wait between clicks", () => {
+    // xdotool also waits after the last click, so a delay on a single one held up the next input for nothing.
+    assert.deepEqual(agentDesktopCommand({ action: "click", x: 5, y: 6 }, size),
+      { args: ["mousemove", "5", "6", "click", "--repeat", "1", "--delay", "0", "1"], release: ["mouseup", "1"] });
+    assert.deepEqual(agentDesktopCommand({ action: "click", x: 5, y: 6, doubleClick: true }, size).args,
+      ["mousemove", "5", "6", "click", "--repeat", "2", "--delay", "80", "1"]);
+    assert.ok(allowedXdotool(agentDesktopCommand({ action: "click", x: 5, y: 6 }, size).args));
   });
 });
 

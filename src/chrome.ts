@@ -96,8 +96,15 @@ export function decideSandbox(mode = config.sandbox): { args: string[]; status: 
  * SwiftShader is gated behind --enable-unsafe-swiftshader in current Chrome, so without it
  * a GPU-less container has no WebGL at all: `canvas.getContext("webgl")` returns null and
  * any site with a 3D or shader-backed renderer hits its own error boundary.
+ *
+ * --disable-gpu-compositing keeps SwiftShader for WebGL only. Without it Chrome takes
+ * SwiftShader for a real GPU and draws every page through it, and one frame of a page with
+ * large gradients can take seconds: on Meta's Business login page, with Chrome on 4 CPUs, a
+ * click took about 7 s to show and used 3 to 4 cores, against about 0.1 s and 1 core with
+ * Chrome's own software drawing. The next page waits as well, because its first WebGL call
+ * needs the same GPU process. WebGL's renderer string, limits and extensions are unchanged.
  */
-const SWIFTSHADER = ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"];
+const SWIFTSHADER = ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--disable-gpu-compositing"];
 
 /** A Linux host with no DRI node has no GPU to hand Chrome — the normal container case. */
 function hasGpuDevice(): boolean {

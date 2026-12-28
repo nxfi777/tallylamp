@@ -27,7 +27,9 @@ export function agentDesktopCommand(input: Action, size: { width: number; height
     const button = input.button ?? "left";
     if (button !== "left" && button !== "middle" && button !== "right") throw Err.invalid("invalid mouse button");
     const b = { left: "1", middle: "2", right: "3" }[button];
-    return { args: [...move(), "click", "--repeat", input.doubleClick === true ? "2" : "1", "--delay", "80", b], release: ["mouseup", b] };
+    // xdotool waits --delay after every click, the last one included, so only a double click has one.
+    const double = input.doubleClick === true;
+    return { args: [...move(), "click", "--repeat", double ? "2" : "1", "--delay", double ? "80" : "0", b], release: ["mouseup", b] };
   }
   if (input.action === "scroll") {
     move();

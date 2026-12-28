@@ -182,6 +182,14 @@ describe("gpu flags", () => {
     assert.ok(sw.args.includes("--use-angle=swiftshader"));
   });
 
+  it("keeps SwiftShader for WebGL and draws pages without it", () => {
+    // Regression: Chrome drew whole pages through SwiftShader, and one frame of Meta's
+    // Business login page took seconds, so clicks there seemed to do nothing.
+    assert.ok(gpuArgs("software").args.includes("--disable-gpu-compositing"));
+    // --disable-gpu would also do it, but it takes a WebGL extension away from sites.
+    assert.ok(!gpuArgs("software").args.includes("--disable-gpu"));
+  });
+
   it("leaves hardware mode alone", () => {
     assert.deepEqual(gpuArgs("hardware"), { args: [], status: "hardware" });
   });
