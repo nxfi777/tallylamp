@@ -430,7 +430,12 @@ async function runGateway(argv) {
     };
     const watchdog = setInterval(() => {
       // The server's heartbeat stopped arriving: the socket is dead even if it looks open.
-      if (Date.now() - lastHeard > SILENCE_MS) ws.close(4000, "heartbeat lost");
+      if (Date.now() - lastHeard <= SILENCE_MS) return;
+      const reason = openedAt ? "heartbeat lost" : "no answer";
+      // Not left to onclose: Node 22 never fires it for a socket closed while still connecting,
+      // and then nothing would ever try again.
+      ended({ code: 4000, reason });
+      ws.close(4000, reason);
     }, 10_000);
 
     ws.onopen = () => {
@@ -441,7 +446,10 @@ async function runGateway(argv) {
     ws.onerror = () => {
       /* onclose follows with the code */
     };
-    ws.onclose = (e) => {
+    let over = false;
+    const ended = (e) => {
+      if (over) return;
+      over = true;
       clearInterval(watchdog);
       clearInterval(drain);
       for (const sock of streams.values()) sock.destroy();
@@ -458,6 +466,7 @@ async function runGateway(argv) {
       console.error(`${openedAt ? "disconnected" : "could not connect"}${e.reason ? ` (${e.reason})` : ""}. Trying again in ${Math.ceil(delay / 1000)}s.`);
       setTimeout(connect, delay);
     };
+    ws.onclose = ended;
 
     ws.onmessage = (ev) => {
       lastHeard = Date.now();
@@ -925,7 +934,12 @@ async function runAndroid(argv) {
     };
 
     const watchdog = setInterval(() => {
-      if (Date.now() - lastHeard > SILENCE_MS) ws.close(4000, "heartbeat lost");
+      if (Date.now() - lastHeard <= SILENCE_MS) return;
+      const reason = openedAt ? "heartbeat lost" : "no answer";
+      // Not left to onclose: Node 22 never fires it for a socket closed while still connecting,
+      // and then nothing would ever try again.
+      ended({ code: 4000, reason });
+      ws.close(4000, reason);
     }, 10_000);
 
     ws.onopen = async () => {
@@ -952,7 +966,10 @@ async function runAndroid(argv) {
       /* onclose follows */
     };
 
-    ws.onclose = (e) => {
+    let over = false;
+    const ended = (e) => {
+      if (over) return;
+      over = true;
       viewerActive = false;
       clearTimeout(viewerTimer);
       clearInterval(watchdog);
@@ -967,6 +984,7 @@ async function runAndroid(argv) {
       console.error(`${openedAt ? "disconnected" : "could not connect"}${e.reason ? ` (${e.reason})` : ""}. Trying again in ${Math.ceil(delay / 1000)}s.`);
       setTimeout(connect, delay);
     };
+    ws.onclose = ended;
 
     ws.onmessage = (ev) => {
       lastHeard = Date.now();
