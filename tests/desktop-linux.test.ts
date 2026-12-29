@@ -87,7 +87,9 @@ it("captures real Xvfb frames and types through Chrome's native address bar", {
     // on a parsed <title> and then typing raced autofocus and lost the first characters. Two
     // quick clicks on one spot are a double-click, which selects a word; collapse it so later
     // typing appends instead of replacing.
-    const html = '<input autofocus style="position:fixed;inset:0;width:100%;height:100%" oninput="document.title=\'typed:\'+this.value" onmousemove="if(!this.dataset.h){this.dataset.h=1;document.title=\'hover\'}" onclick="document.title=\'clicks:\'+(this.dataset.n=(+this.dataset.n||0)+1);this.setSelectionRange(this.value.length,this.value.length)"><script>document.title="desktop-smoke"</script>';
+    // "hover" takes two positions: Chrome reports a pointer already resting where the page appears
+    // as one movement, which replaced the first title before anybody had looked.
+    const html = '<input autofocus style="position:fixed;inset:0;width:100%;height:100%" oninput="document.title=\'typed:\'+this.value" onmousemove="const x=this.dataset.x;this.dataset.x=event.clientX;if(x&&x!=event.clientX&&!this.dataset.h){this.dataset.h=1;document.title=\'hover\'}" onclick="document.title=\'clicks:\'+(this.dataset.n=(+this.dataset.n||0)+1);this.setSelectionRange(this.value.length,this.value.length)"><script>document.title="desktop-smoke"</script>';
     send({ type: "paste", text: `data:text/html,${encodeURIComponent(html)}` });
     key("Enter", "rawKeyDown"); key("Enter", "keyUp");
     await titled("desktop-smoke");
