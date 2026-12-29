@@ -172,6 +172,84 @@ describe("browser realism differential", { skip: !chromeAvailable }, () => {
   });
 });
 
+describe("two agents in one real browser", { skip: !chromeAvailable, timeout: 120_000 }, () => {
+  it("lets both click at the same moment, each in its own tab, and keeps both pages drawing", async () => {
+    const { startTestServer, json } = await import("./helpers.js");
+    const { adminPrincipal, createAgent } = await import("../src/auth.js");
+    const { letIn } = await import("../src/lending.js");
+    const { createServer } = await import("node:http");
+    const env = { ...process.env };
+    const site = createServer((req, res) => res.setHeader("Content-Type", "text/html").end(
+      `<title>${req.url}</title><button onclick="clicks++">Press</button>
+       <script>let clicks = 0, drawn = 0; (function draw() { drawn++; requestAnimationFrame(draw); })();</script>`));
+    await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
+    const ctx = await startTestServer();
+    process.env.TALLYLAMP_FAKE_CHROME = "0"; // The helper starts with a stand-in for Chrome.
+    process.env.TALLYLAMP_ALLOW_PRIVATE_NETWORK = "1"; // Local fixture only.
+    process.env.TALLYLAMP_XVFB = process.platform === "linux" ? "1" : "0";
+
+    type Result = { isError?: boolean; content: Array<{ text?: string }> };
+    let requestId = 0;
+    const connect = async (name: string) => {
+      const { agent, token } = createAgent({ name });
+      const rpc = async (method: string, params: unknown, sid?: string) => {
+        const response = await json(`${ctx.url}/mcp`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/json, text/event-stream", "Content-Type": "application/json", ...(sid ? { "MCP-Session-Id": sid } : {}) },
+          body: JSON.stringify({ jsonrpc: "2.0", id: ++requestId, method, params }),
+        });
+        const { body } = response;
+        const envelope = typeof body === "string" ? JSON.parse(body.split("\n").find((line) => line.startsWith("data:"))!.slice(5)) : body;
+        return { result: envelope.result as Result, sid: response.headers.get("mcp-session-id")! };
+      };
+      const { sid } = await rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name, version: "1" } });
+      const call = async (tool: string, args: Record<string, unknown>) => {
+        const { result } = await rpc("tools/call", { name: tool, arguments: args }, sid);
+        return { isError: Boolean(result.isError), text: result.content.map((item) => item.text ?? "").join("\n") };
+      };
+      return { agent, call };
+    };
+    type Agent = Awaited<ReturnType<typeof connect>>;
+    const found = (text: string, pattern: RegExp) => { const match = pattern.exec(text); assert.ok(match, text); return match[1]!; };
+
+    try {
+      const claude = await connect("Claude");
+      const codex = await connect("Codex");
+      const browserId = found((await claude.call("tallylamp_create_browser", { name: "Shared" })).text, /"browserId":\s*"([^"]+)"/);
+      letIn(ctx.browsers, adminPrincipal(), browserId, codex.agent.id, "control");
+
+      const open = async (who: Agent, page: string) => {
+        const url = `http://127.0.0.1:${(site.address() as { port: number }).port}/${page}`;
+        const pageId = Number(found((await who.call("new_page", { browserId, url })).text, new RegExp(`^(\\d+): .*/${page}\\b`, "m")));
+        const uid = found((await who.call("take_snapshot", { browserId, pageId })).text, /uid=(\S+) button "Press"/);
+        return { browserId, pageId, uid };
+      };
+      const one = await open(claude, "one");
+      const two = await open(codex, "two"); // Opens behind the first, which stays in front.
+      const clicked = await Promise.all([claude.call("click", one), codex.call("click", two)]);
+      assert.ok(clicked.every((result) => !result.isError), clicked.map((result) => result.text).join("\n"));
+
+      const look = "async () => { const before = drawn; await new Promise((r) => setTimeout(r, 500)); return [clicks, document.visibilityState, drawn > before]; }";
+      const seen = await Promise.all([
+        claude.call("evaluate_script", { browserId, pageId: one.pageId, function: look }),
+        codex.call("evaluate_script", { browserId, pageId: two.pageId, function: look }),
+      ]);
+      for (const { text } of seen) assert.match(text, /\[\s*1,\s*"visible",\s*true\s*\]/);
+
+      const theirs = Number(found((await codex.call("list_pages", { browserId })).text, /^(\d+): .*\/one\b.*in use by Claude/m));
+      const refused = await codex.call("click", { ...one, pageId: theirs });
+      assert.ok(refused.isError && refused.text.includes("tab_in_use"), refused.text);
+      assert.match((await codex.call("take_snapshot", { browserId, pageId: theirs })).text, /button "Press"/);
+    } finally {
+      await ctx.close();
+      site.closeAllConnections();
+      await new Promise((resolve) => site.close(resolve));
+      for (const name of Object.keys(process.env)) if (!(name in env)) delete process.env[name];
+      Object.assign(process.env, env);
+    }
+  });
+});
+
 describe("gpu flags", () => {
   it("gives a GPU-less container a working software WebGL backend", () => {
     const sw = gpuArgs("software");
