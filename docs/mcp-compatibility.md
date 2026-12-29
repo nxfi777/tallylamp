@@ -42,10 +42,9 @@ Multiple agents can operate different browsers through one MCP session. Browser
 tools accept a `browserId`; it is optional for driving tools such as
 `navigate_page` and `take_snapshot`. An explicit ID routes that call to the named
 browser without changing the session's default browser. Calls for different
-browsers can run concurrently. Agents using the same browser in one session
-share its selected tab; a browser ID selects a target and does not grant access.
-The client must also dispatch requests concurrently; a client that queues all
-tool calls still executes them in sequence.
+browsers can run concurrently. A browser ID selects a target and does not grant
+access. The client must also dispatch requests concurrently; a client that queues
+all tool calls still executes them in sequence.
 
 For example, two agents sharing a session can call:
 
@@ -70,6 +69,46 @@ after a reconnect cannot identify the originating agent from shared credentials;
 when automatic restoration is ambiguous, pass `browserId` explicitly or call
 `tallylamp_use_browser` to select the intended default. Shared-session agents
 should continue passing explicit IDs after reconnecting.
+
+### Several agents in one browser
+
+Agents can also work in the same browser at the same time, each in its own tab.
+This covers browsers Tallylamp runs and [linked browsers](linked-browsers.md).
+Each agent needs access to the browser first: see
+[let a second agent in](usage.md#let-a-second-agent-in).
+
+- **Open a tab with `new_page` and pass its `pageId` on every call.** While
+  another agent is working in the browser, `new_page` opens the tab in the
+  background unless told otherwise, so it does not cover theirs.
+- **Acting in a tab reserves it.** The first session to click, type, navigate or
+  run a script in a tab has it until it leaves the tab alone for three minutes or
+  disconnects. Anyone else who acts there gets a `tab_in_use` error naming the
+  agent. Reading a tab is always allowed and reserves nothing.
+- `list_pages` marks the tabs other agents are using, and each agent is told once
+  when another one is working in its browser.
+- **Whatever would affect everybody is refused while somebody else is working.**
+  Stopping, deleting or saving the browser and `resize_page` return
+  `others_at_work`. Use `emulate` to change the size of one page.
+- **A person who takes control has the browser alone.** Every agent waits.
+
+What to know before relying on it:
+
+- Page IDs belong to one MCP session. The same tab can have a different ID in
+  another session, so agents must not pass them to each other.
+- Agents that share one session, such as subagents, count as one. Only their own
+  `pageId` keeps them apart, and their calls to one browser take turns.
+- Every tab shares the browser's cookies and logins. If one agent signs out of a
+  site, the others are signed out too.
+- An open `alert`, `confirm` or `prompt` freezes its page for every agent. Agents
+  already connected keep working in their own tabs. One that connects afterwards
+  cannot start until the dialog is closed. After 30 seconds it gets a
+  `browser_unavailable` error that says so, and it can retry. A page still waiting
+  for a site that never answers holds it up in the same way.
+- A page a click opens belongs to nobody until an agent acts in it.
+- An agent sees the console messages logged after it connected, not earlier ones.
+- `tallylamp_desktop_action` goes to whatever is in front. If another session has
+  changed that since the agent's last `tallylamp_desktop_screenshot`, the action
+  is refused until it takes a new one.
 
 ## Claude Code
 

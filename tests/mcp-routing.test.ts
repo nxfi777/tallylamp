@@ -9,7 +9,7 @@ import { createTunnel } from "../src/tunnels.js";
 import { startTestServer, json, type TestCtx } from "./helpers.js";
 
 type Result = { isError?: boolean; content: Array<{ text?: string }>; tools?: Tool[] };
-type Binding = { browserId: string; closed: boolean; child?: { client: Client; workerId?: string; bridgeId?: string } };
+type Binding = { browserId: string; closed: boolean; firstAnswer?: Promise<unknown>; child?: { client: Client; workerId?: string; bridgeId?: string } };
 type Session = { browserId?: string; bindings: Map<string, Binding> };
 type Gateway = { sessions: Map<string, Session>; startBinding(session: Session, binding: Binding, row: BrowserRow): Promise<void> };
 const deferred = () => {
@@ -68,9 +68,12 @@ describe("MCP browser routing", { timeout: 10_000 }, () => {
     const start = gateway.startBinding.bind(ctx.mcp);
     gateway.startBinding = async (s, binding, row) => {
       await start(s, binding, row);
+      binding.firstAnswer = Promise.resolve();
       binding.child = { client: {
         close: async () => { closes.push(row.id); },
         callTool: async ({ name, arguments: args }: { name: string; arguments: Record<string, unknown> }) => {
+          // The gateway asks this for itself, to know which tab a page number means.
+          if (name === "get_tab_id") return { content: [], structuredContent: { tabId: `${row.id}:${String(args.pageId)}` } };
           calls.push({ browserId: row.id, name, args });
           await onCall(row.id, name);
           return { content: [{ type: "text", text: row.id }] };

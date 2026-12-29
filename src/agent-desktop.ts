@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { Principal } from "./auth.js";
 import { getAgent, requireScope } from "./auth.js";
 import type { BrowserManager } from "./browsers.js";
-import { exited, type ChromeRuntime } from "./chrome.js";
+import { exited } from "./chrome.js";
 import { config } from "./config.js";
 import { Err } from "./errors.js";
 import { hub } from "./events.js";
@@ -71,8 +71,6 @@ export function authorizeAgentDesktop(browsers: BrowserManager, p: Principal, id
   }
   if (!row.agent_desktop_enabled) throw Err.unauthorized("User permission required. Ask the user or administrator to open this browser in the dashboard, go to Settings > Extensions, and turn on Allow agent control. Explain that this grants full Chrome UI access, including settings and host-file dialogs. Wait for approval; do not retry or try to enable it yourself.");
   if (browsers.isHumanControlled(id)) throw Err.humanControlling();
-  const control = browsers.controlState(id);
-  if (control.controllerType === "agent" && control.controllerId !== p.id) throw Err.alreadyControlled();
   const rt = browsers.runtime(id);
   if (!rt?.display || !(rt.desktopSpawn || (config.fullBrowser && rt.xvfb)) || exited(rt.chrome)) {
     throw Err.browserUnavailable("native browser tools need a running browser with a dedicated Xvfb display");
@@ -92,14 +90,13 @@ export async function agentDesktop(browsers: BrowserManager, principal: Principa
   if (rt.desktopSpawn) spawnProcess = rt.desktopSpawn;
   const command = screenshot ? null : agentDesktopCommand(input, rt.screen);
   if (!screenshot && busy.has(id)) throw Err.browserUnavailable("another native browser operation is in progress; retry after it finishes");
-  const initialLease = browsers.controlState(id).leaseToken;
   if (!screenshot) busy.add(id);
   const env = { PATH: process.env.PATH, DISPLAY: rt.display!, LANG: "C.UTF-8" };
   let child: ChildProcess | undefined;
   let abort: ((reason: Error) => void) | undefined;
   const check = () => {
-    const current: ChromeRuntime = authorizeAgentDesktop(browsers, principal, id);
-    if (current !== rt || browsers.controlState(id).leaseToken !== initialLease) throw Err.browserUnavailable("browser or control lease changed during the native operation");
+    // A person taking over is refused in there. Another agent joining this browser is not a reason to stop.
+    if (authorizeAgentDesktop(browsers, principal, id) !== rt) throw Err.browserUnavailable("the browser restarted during the native operation");
   };
   const onEvent = () => {
     try { check(); } catch (e) {

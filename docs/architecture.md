@@ -111,6 +111,18 @@ Callers can inspect `retryable` without parsing the message. Read-only tools
 such as `take_snapshot` and `take_screenshot` keep working, and the MCP session
 stays open.
 
+Because every session has a child of its own, sessions in one browser do not wait
+for each other. `src/tab-sharing.ts` keeps them out of each other's tabs: the first
+session to act in a tab holds it until it has left the tab alone for three minutes
+or ends. Each child numbers the pages for itself, so tabs are told apart by the
+`tabId` that the child's `get_tab_id` returns, which is the same through every child.
+The state is in memory, like the sessions. A client that reconnects is not held up
+by its own lost session: that session's earlier work counts as the new one's.
+A new child is sent nothing but `list_pages` until Chrome has answered that. A page
+that is stuck can hold up the answer, and the child would run whatever had queued
+behind it long after the agent was told it had failed. See
+[several agents in one browser](mcp-compatibility.md#several-agents-in-one-browser).
+
 ## Linked browsers
 
 A linked browser is not launched here. The Tallylamp Link extension in a person's
@@ -157,6 +169,9 @@ An agent requesting another agent's browser gets `unauthorized` (403) by default
 Agent-to-agent lending requires explicit `browser:lend` and `browser:borrow` scopes.
 Both are excluded from `DEFAULT_AGENT_SCOPES`, as is `seed:use`, because access to a
 browser also gives access to the sessions still logged into its profile.
+The administrator can let an agent into any managed browser without either scope, in
+the dashboard or with `PUT /api/v1/browsers/:id/grants/:agentId` and an optional
+`{"access":"read"}`. That grant lasts until revoked.
 
 Requesting a browser the **administrator** owns is a separate path with different
 rules, described under [asking the administrator](#asking-the-administrator) below.
@@ -212,8 +227,8 @@ Every tool in `MUTATING_TOOLS` is refused with a non-retryable
 offered those tools in `tools/list` at all.
 
 A read bind differs from a control bind in two further ways. It does not take the
-agent control lease, so a reader never displaces another agent and never shows a
-person that their browser has been taken. And it never foregrounds a tab: the bind
+agent control lease or hold any tab, so a reader is never in another agent's way and
+never shows a person that their browser has been taken. And it never foregrounds a tab: the bind
 and `tallylamp_select_page` both pass `bringToFront: false`, which
 chrome-devtools-mcp honours by moving only its own per-child page pointer. Reading
 therefore continues to work while a human holds control, as non-mutating tools

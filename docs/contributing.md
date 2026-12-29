@@ -11,6 +11,10 @@
   `browser:lend` / `browser:borrow` scopes, which are NOT default. Requests return immediately. An owner can answer on its next tool call;
   eligible browsers can also be granted after an idle timeout because Tallylamp
   cannot wake an idle or crashed owner. A grant permits driving, never deletion.
+  A grant from the administrator needs neither scope.
+- Several agents can drive one browser at once. `tab-sharing.ts` decides who may act
+  in which tab. A tool that affects the whole browser must be refused while another
+  agent is working there (`assertAlone` in `mcp.ts`).
 - CDP and the viewer backend bind loopback. Do not publish 9222.
 - Under the default network policy, a loopback tunnel is the only way a browser
   reaches a private address. `TALLYLAMP_ALLOW_PRIVATE_NETWORK=1` is an operator

@@ -47,6 +47,8 @@ sites where you need to sign in yourself.
   The owning agent can load an unpacked build and reload it after changes.
 - Let an agent look at one of your browsers without touching it. Approve its
   request at **read**, and it can see pages but not click, type or navigate.
+- Let two or more agents work in one browser at the same time, each in its own
+  tab. This works in a [linked browser](docs/linked-browsers.md) too.
 
 Chrome runs in headed mode, not headless mode. Emulation changes selected browser
 settings for testing; it does not make an agent behave like a person. Sites may
@@ -197,6 +199,10 @@ nothing more. You can also approve a control request as read only. Pick how long
 grant lasts, from 30 minutes up to until you revoke it. The browser's **Access** tab lists
 everyone with access, with a **Revoke** button for each. See
 [lending and granting access](docs/architecture.md#lending-and-granting-access-to-a-browser).
+
+You can also choose **Add an agent…** on that tab without waiting for a request. Agents
+with control can work in the browser at the same time, and none can act in a tab another
+is using. See [letting a second agent in](docs/usage.md#let-a-second-agent-in).
 
 ### Per-browser proxies
 

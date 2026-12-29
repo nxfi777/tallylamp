@@ -58,7 +58,7 @@ describe("profile site inventory", () => {
 
   it("prefills the manual form from the viewer's active tab, not the cached URL", async () => {
     const source = readFileSync(new URL("../dashboard/app.js", import.meta.url), "utf8");
-    const functions = ["browserView", "siteAccessSection", "controllerName", "currentOrigin", "addSite"].map(name => {
+    const functions = ["browserView", "siteAccessSection", "currentOrigin", "addSite"].map(name => {
       const match = source.match(new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, "m"));
       assert.ok(match, `missing dashboard function ${name}`);
       return match[0];
@@ -81,7 +81,7 @@ describe("profile site inventory", () => {
       principal: () => "Test", layout() {}, icon() {}, tunnelSection() {}, guestSection() {}, guestHolds: () => false, canMove: () => false,
       dataNotice: () => null,
       // The page's own sections: rendering them is not what this test is about.
-      connectionSection: () => ({ refresh() {} }), pageSection() {}, loansSection() {}, activitySection() {}, statusPill() {}, agentPill() {}, starButton() {}, stagePoster: () => null,
+      connectionSection: () => ({ refresh() {} }), pageSection() {}, loansSection() {}, activitySection() {}, statusPill() {}, agentPill() {}, controllerLabel() {}, starButton() {}, stagePoster: () => null,
       tabBar: () => ({ select() {}, setCount() {} }), detailTabs: new Map(),
       ICON_BACK: [], ICON_FORWARD: [], ICON_RELOAD: [], ICON_FULLSCREEN: [], ICON_PLUS: [], ICON_CHEVRON: [], ICON_MORE: [], ICON_LAYERS: [],
       connectViewer: (...args: unknown[]) => { active = args[5] as typeof active; },

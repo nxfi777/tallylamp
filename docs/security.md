@@ -281,7 +281,7 @@ host filesystem from an authorized native operator.
 
 The tools check the actual target browser, not just the MCP session binding. They
 recheck ownership, the saved grant, current agent status/scopes, runtime identity and
-control lease during execution. Human takeover and grant revocation cancel in-flight
+that no person has control during execution. Human takeover and grant revocation cancel in-flight
 work. Calls are serialized per browser, have input/output and time limits, and clean up
 keys/buttons even on interruption. Raw key-down or button-down operations are not exposed
 to agents. Typed text and screenshots are not included in audit logs.
@@ -415,6 +415,13 @@ desktop tools and the tunnel tools are all refused. Approve at `control` and it
 can act as you on those sites.
 A request for `control` can be approved at `read` instead. An answer can never
 grant more than was asked for.
+
+You can also add an agent yourself, on the browser's **Access** tab, whoever owns
+the browser. That needs no request and no scope: `browser:borrow` and
+`browser:lend` limit what agents arrange between themselves, not what you decide.
+Agents with `control` can work in one browser at the same time. They are kept out of
+each other's tabs so that their work does not collide. That is not a security
+boundary: each can read every tab, and all of them act with the same logins.
 
 Neither level permits deleting the browser, stopping it, saving or cloning its
 profile, installing, reloading or uninstalling extensions, or changing its proxy,

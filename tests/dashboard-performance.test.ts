@@ -86,7 +86,7 @@ test('an agent beat lights its browser once, clears itself, and refetches nothin
   let repaints = 0;
   const ctx = {
     state: { agents: [{ id: 'a1', name: 'Claude (connector)' }] },
-    agentBusy: new Map<string, { name: string }>(), AGENT_BUSY_MS: 15_000,
+    agentBusy: new Map<string, Map<string, { name: string }>>(), AGENT_BUSY_MS: 15_000,
     setTimeout: (cb: () => void) => { timers.push(cb); return timers.length; }, clearTimeout: () => {},
     document: { querySelectorAll: () => [{ repaint: () => { repaints++; } }] },
     CSS: { escape: (s: string) => s },
@@ -95,10 +95,35 @@ test('an agent beat lights its browser once, clears itself, and refetches nothin
   mark('b1', { agentId: 'a1', agent: 'Old name (connector)' });
   mark('b1', { agentId: 'a1' });
   assert.equal(repaints, 1, 'a second beat from the same agent repaints nothing');
-  assert.equal(ctx.agentBusy.get('b1')!.name, 'Claude', 'the current name, without the connector suffix');
+  assert.equal(ctx.agentBusy.get('b1')!.get('a1')!.name, 'Claude', 'the current name, without the connector suffix');
   timers.at(-1)!();
   assert.equal(ctx.agentBusy.has('b1'), false);
   assert.equal(repaints, 2, 'going quiet repaints the line back');
   const handler = source.slice(source.indexOf('if (ev.type === "browser.agent_active")'), source.indexOf('if (ev.type === "browser.moving")'));
   assert.match(handler, /markAgentBusy\(ev\.browserId, ev\.payload\);\s*return;/, 'a beat must not queue the fleet refetch');
+});
+test('two agents at work in one browser are both named, and each goes quiet on its own', () => {
+  const timers: Array<() => void> = [];
+  const { mark, who, inControl } = runInNewContext(`${['markAgentBusy', 'atWork', 'whoIsWorking', 'repaintAgentBusy', 'controllerName'].map(fn).join(';')};
+    ({ mark: markAgentBusy, who: whoIsWorking, inControl: controllerName })`, {
+    state: { agents: [{ id: 'a1', name: 'Claude (connector)' }, { id: 'a2', name: 'Codex' }, { id: 'a3', name: 'Cursor' }] },
+    agentBusy: new Map(), AGENT_BUSY_MS: 15_000,
+    setTimeout: (cb: () => void) => timers.push(cb), clearTimeout: () => {},
+    document: { querySelectorAll: () => [] }, CSS: { escape: (s: string) => s }, guestHolds: () => false,
+  });
+  // The first to connect holds the lease. It never meant the other one could not act.
+  const browser = { id: 'b1', control: { controllerType: 'agent', controllerId: 'a1' } };
+  assert.equal(who('b1'), null);
+  assert.equal(inControl(browser), 'Claude');
+  mark('b1', { agentId: 'a1' });
+  assert.equal(who('b1'), 'Claude is working');
+  mark('b1', { agentId: 'a2' });
+  assert.equal(who('b1'), 'Claude and Codex are working');
+  assert.equal(inControl(browser), 'Claude, Codex');
+  assert.equal(inControl({ ...browser, control: { controllerType: 'human', controllerId: 'admin' } }), 'Administrator', 'a person has it alone');
+  assert.equal(who('b2'), null, 'only in the browser they are in');
+  mark('b1', { agentId: 'a3' });
+  assert.equal(who('b1'), '3 agents are working');
+  timers[0]!(); timers[2]!();
+  assert.equal(who('b1'), 'Codex is working');
 });

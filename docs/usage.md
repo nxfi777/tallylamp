@@ -164,7 +164,8 @@ have to guess a duration for a short transition.
 Later frames arrive only when the page repaints. A still page can therefore yield
 no motion frames. Captures stay in memory, have server-side limits, and report
 which limit stopped them. A human control lease blocks recording as it does
-other mutating tools.
+other mutating tools. Each agent's recording is its own, and up to four can run
+in one browser at once.
 
 ## Agents and browser ownership
 
@@ -197,6 +198,21 @@ use that profile later. See
 [lending and granting access](architecture.md#lending-and-granting-access-to-a-browser)
 for the separate rules for handing a browser to an agent, and for the read-only
 access level that lets one see pages without acting on them.
+
+### Let a second agent in
+
+Two or more agents can work in one browser at the same time, each in its own tabs.
+Open the browser's **Access** tab and choose **Add an agent…**, then pick the agent
+and whether it can click and type or only read. It needs no extra permission and
+lasts until you choose **Revoke**. An agent can also ask for access itself, and the
+request appears on **Requests**. For a [linked browser](linked-browsers.md#change-who-can-use-it),
+tick both agents under **Who can use it** instead.
+
+Every tab shares the browser's logins, so an agent you add acts as whoever is
+signed in there. Letting it click and type closes the browser's loopback tunnels, and
+no new one can be opened until you revoke its access.
+The dashboard shows who is working. **Take control** pauses all of them.
+See [how agents stay out of each other's way](mcp-compatibility.md#several-agents-in-one-browser).
 
 ## Browser details and identity
 

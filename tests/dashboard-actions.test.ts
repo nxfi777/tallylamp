@@ -262,6 +262,46 @@ test("dismissing failed sign-out retains the current page and permits another at
   assert.deepEqual(routes, []);
 });
 
+test("adding an agent offers the ones it would change something for, and gives the access chosen", async () => {
+  const calls: unknown[] = [];
+  const said: string[] = [];
+  const env = harness([...forms, "agentsByUse", "letAgentIn"], {
+    state: { agents: [
+      { id: "owner", name: "Claude", enabled: true, createdAt: "1" },
+      { id: "inside", name: "Codex", enabled: true, createdAt: "1" },
+      { id: "reader", name: "Cursor", enabled: true, createdAt: "1", lastSeenAt: "2026-01-01" },
+      { id: "off", name: "Retired", enabled: false, createdAt: "1" },
+      { id: "recent", name: "Gemini", enabled: true, createdAt: "1", lastSeenAt: "2026-01-02" },
+    ] },
+    api: async (path: string, options: object) => { calls.push({ path, ...options }); return {}; },
+    act: (run: () => Promise<void>) => run(), render: async () => {}, ago: () => "1h ago", flash: (text: string) => said.push(text),
+  });
+  const browser = { id: "b1", name: "Research", owner: { type: "agent", id: "owner" },
+    lentTo: [{ granteeId: "inside", access: "control" }, { granteeId: "reader", access: "read" }] };
+  const adding = env.letAgentIn(browser);
+  const form = env.document.body.querySelector("form");
+  const [agent, access] = form.querySelectorAll("select");
+  assert.deepEqual(agent.children.map((o: Element) => o.textContent), ["Gemini, last used 1h ago", "Cursor, last used 1h ago"]);
+  assert.doesNotMatch(form.textContent, /tunnel/);
+  agent.value = "reader";
+  access.value = "control";
+  await form.events.submit(event());
+  await adding;
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ path: "/api/v1/browsers/b1/grants/reader", method: "PUT", body: { access: "control" } }]);
+  assert.deepEqual(said, ["Cursor can now work in Research, alongside any other agent."]);
+
+  const again = env.letAgentIn(browser, [{ authority: "localhost:3000" }]);
+  const second = env.document.body.querySelector("form");
+  assert.match(second.textContent, /closes this browser's open tunnel/, "a side effect is said before it happens");
+  second.querySelector('button[type="button"]').events.click(event());
+  assert.equal(await again, undefined);
+
+  env.state.agents = env.state.agents.slice(0, 2);
+  await env.letAgentIn(browser);
+  assert.match(said[1]!, /no other agent to add to Research/);
+  assert.equal(calls.length, 1);
+});
+
 test("pairing denial cannot race approval and failed denial keeps the code retryable", async () => {
   const request = deferred();
   const screens: Element[] = [];

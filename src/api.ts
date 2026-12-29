@@ -22,7 +22,7 @@ import {
 } from "./auth.js";
 import { rateLimit } from "./rate-limit.js";
 import type { BrowserManager } from "./browsers.js";
-import { inbox, answerRequest, revokeGrant } from "./lending.js";
+import { inbox, answerRequest, letIn, revokeGrant } from "./lending.js";
 import { assertMaySeeTunnels, createTunnel, listTunnels, revokeTunnel, tunnelIsConnected } from "./tunnels.js";
 import { createGateway, gatewayCommand, gatewayView, listGateways, removeGateway } from "./gateways.js";
 import {
@@ -559,6 +559,13 @@ export function mountApi(app: Express, browsers: BrowserManager): void {
   api.post("/api/v1/browsers/:id/lendable", (req, res) => {
     const row = browsers.setLendable(req.params.id, req.body?.lendable === true, req.principal!);
     res.json({ browser: browsers.publicView(row) });
+  });
+
+  api.put("/api/v1/browsers/:id/grants/:granteeId", requireAdmin, (req, res) => {
+    const access = req.body?.access ?? "control";
+    if (access !== "read" && access !== "control") throw Err.invalid("access must be read or control");
+    letIn(browsers, req.principal!, req.params.id, req.params.granteeId, access);
+    res.json({ browser: browsers.publicView(browsers.row(req.params.id)) });
   });
 
   api.delete("/api/v1/browsers/:id/grants/:granteeId", (req, res) => {

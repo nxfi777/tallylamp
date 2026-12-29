@@ -1185,9 +1185,12 @@ const guestHolds = (b) => String(b.control?.controllerId || "").startsWith("gues
 
 function controllerName(b) {
   const c = b.control;
-  if (!c?.controllerType || c.controllerType === "none") return "No controller";
   if (guestHolds(b)) return "Guest";
-  if (c.controllerType === "human") return "Administrator";
+  if (c?.controllerType === "human") return "Administrator";
+  // Agents share a browser, so it is in the hands of all those at work in it.
+  const working = atWork(b.id);
+  if (working.length) return working.join(", ");
+  if (!c?.controllerType || c.controllerType === "none") return "No controller";
   const agent = state.agents.find(a => a.id === c.controllerId);
   return agent ? agent.name.replace(/\s*\(connector\)$/, "") : (c.controllerId || "Agent");
 }
@@ -2020,6 +2023,12 @@ async function homeView() {
  * holding a bank login. Stating the consequence next to the switch is cheaper than a
  * confirmation dialog and it is there before the click rather than after it.
  */
+/** The agents that pass `keep`, most recently used first. */
+function agentsByUse(keep) {
+  return state.agents.filter(keep).sort((a, b) =>
+    String(b.lastSeenAt || "").localeCompare(String(a.lastSeenAt || "")) || String(b.createdAt).localeCompare(String(a.createdAt)));
+}
+
 /**
  * Choose the agents that may use a linked browser. "Any agent" is its own box rather than a
  * list entry because it is a different promise: it covers agents connected later, and says so.
@@ -2028,9 +2037,7 @@ async function homeView() {
  */
 function agentPicker(selected, anyAgent) {
   const chosen = new Set(selected);
-  const agents = state.agents
-    .filter((a) => a.enabled || chosen.has(a.id))
-    .sort((a, b) => String(b.lastSeenAt || "").localeCompare(String(a.lastSeenAt || "")) || String(b.createdAt).localeCompare(String(a.createdAt)));
+  const agents = agentsByUse((a) => a.enabled || chosen.has(a.id));
   // Two connectors from one app, both new and unused, would otherwise read identically.
   const repeated = new Set(agents.map((a) => a.name).filter((n, i, all) => all.indexOf(n) !== i));
   const boxes = [];
@@ -2083,7 +2090,7 @@ function linkedAccessSection(b) {
       }),
     }, "Save");
     host.replaceChildren(picker.el, h("div", { class: "row" }, save),
-      h("p", { class: "sub" }, "An agent you untick loses this browser at its next tool call. Agents cannot lend a linked browser to each other."));
+      h("p", { class: "sub" }, "Agents you tick can work in it at the same time, each in its own tabs. One you untick loses it at its next tool call. Agents cannot lend a linked browser to each other."));
   }, (e) => host.replaceChildren(h("div", { class: "err" }, e.message)));
   return host;
 }
@@ -2442,7 +2449,7 @@ function loansSection(b) {
   const loans = b.lentTo || [];
   if (!loans.length) {
     return h("div", { class: "settings" }, h("div", { class: "setting" }, h("div", { class: "setting-text" },
-      h("div", { class: "sub" }, "Only its owner can use it. When another agent asks for it, the request shows up in Requests."))));
+      h("div", { class: "sub" }, `${b.owner.type === "agent" ? "Only its owner can use it." : "No agent can use it yet."} Agents you add can work here at the same time, each in its own tabs. When an agent asks for access, the request shows up in Requests.`))));
   }
   return h("div", { class: "settings" }, ...loans.map((g) => {
     const agent = (state.agents || []).find((a) => a.id === g.granteeId);
@@ -2464,6 +2471,30 @@ function loansSection(b) {
       }),
     }, "Revoke"));
   }));
+}
+
+/** Let another agent in without it having to ask, so that two can work in this browser at once. */
+async function letAgentIn(b, tunnels) {
+  const inside = new Set([b.owner.id, ...(b.lentTo || []).filter((g) => g.access !== "read").map((g) => g.granteeId)]);
+  const agents = agentsByUse((a) => a.enabled && !inside.has(a.id));
+  if (!agents.length) {
+    flash(`There is no other agent to add to ${b.name}. Connect one on the Agents page first.`);
+    return;
+  }
+  const answers = await askFor("Let an agent use this browser", [
+    { name: "agentId", label: "Agent", options: agents.map((a) => ({ value: a.id, label: `${a.name}, ${a.lastSeenAt ? `last used ${ago(a.lastSeenAt)}` : "never used"}` })) },
+    { name: "access", label: "It can", value: "control", options: [
+      { value: "control", label: "Click, type and navigate" },
+      { value: "read", label: "Only read pages" },
+    ], hint: ["Every tab shares this browser's logins, so it acts as whoever is signed in here.",
+      tunnels?.length ? "Letting it click also closes this browser's open tunnel, so that it cannot reach your machine." : null] },
+  ], "Give access", (values) => api(`/api/v1/browsers/${b.id}/grants/${values.agentId}`, { method: "PUT", body: { access: values.access } }));
+  if (!answers) return;
+  await act(async () => {
+    const who = agents.find((a) => a.id === answers.agentId)?.name || answers.agentId;
+    flash(answers.access === "read" ? `${who} can now read ${b.name}.` : `${who} can now work in ${b.name}, alongside any other agent.`, true);
+    await render();
+  });
 }
 
 /** Tool calls and host events, newest first, with a filter once there is more than one kind. */
@@ -2637,11 +2668,11 @@ function tunnelSection(tunnels) {
 const CHANGING_STATES = new Set(["starting", "stopping", "moving", "queued"]);
 
 /**
- * Which browsers an agent is acting in right now. Holding control says nothing about that: an
+ * Which agents are acting in each browser right now. Holding control says nothing about that: an
  * agent can hold a browser for an hour and make one call in it. While its calls keep coming the
- * server sends a beat every few seconds (browser.agent_active), and a browser counts as busy for
- * 15 s after the last one, which spans a model's pause between calls without lingering once it
- * has stopped.
+ * server sends a beat every few seconds (browser.agent_active), and an agent counts as working for
+ * 15 s after its last one, which spans a model's pause between calls without lingering once it
+ * has stopped. Several can work in one browser, so each has a clock of its own.
  */
 const AGENT_BUSY_MS = 15_000;
 const agentBusy = new Map();
@@ -2650,28 +2681,53 @@ function markAgentBusy(id, payload) {
   if (!id) return;
   const known = state.agents.find((a) => a.id === payload?.agentId)?.name || payload?.agent;
   const name = known ? known.replace(/\s*\(connector\)$/, "") : "An agent";
-  const prev = agentBusy.get(id);
+  const who = payload?.agentId || "";
+  if (!agentBusy.has(id)) agentBusy.set(id, new Map());
+  const here = agentBusy.get(id);
+  const prev = here.get(who);
   clearTimeout(prev?.timer);
   const timer = setTimeout(() => {
-    agentBusy.delete(id);
+    here.delete(who);
+    if (!here.size) agentBusy.delete(id);
     repaintAgentBusy(id);
   }, AGENT_BUSY_MS);
-  agentBusy.set(id, { name, timer });
+  here.set(who, { name, timer });
   if (prev?.name !== name) repaintAgentBusy(id);
+}
+
+/** The agents at work in a browser now, each named once. */
+function atWork(id) {
+  return [...new Set([...(agentBusy.get(id)?.values() || [])].map((a) => a.name))];
+}
+
+/** "Claude and Codex are working", or null. A card has room for two names. */
+function whoIsWorking(id) {
+  const names = atWork(id);
+  if (!names.length) return null;
+  if (names.length > 2) return `${names.length} agents are working`;
+  return `${names.join(" and ")} ${names.length > 1 ? "are" : "is"} working`;
 }
 
 function repaintAgentBusy(id) {
   for (const el of document.querySelectorAll(`[data-agent-busy="${CSS.escape(id)}"]`)) el.repaint?.();
 }
 
+/** Text about who has a browser, in an element that keeps up as agents come and go. */
+function controllerLabel(tag, b, text = controllerName) {
+  const el = h(tag, { "data-agent-busy": b.id });
+  el.repaint = () => { el.textContent = text(b); };
+  el.repaint();
+  return el;
+}
+
 /** A card's line about who has the browser, which says so while an agent is working in it. */
 function agentLine(b) {
-  const held = b.control?.controllerType && b.control.controllerType !== "none" ? `${controllerName(b)} has control` : "No controller";
   const el = h("div", { class: "who", "data-agent-busy": b.id });
   el.repaint = () => {
-    const busy = agentBusy.get(b.id);
-    el.classList.toggle("busy", Boolean(busy));
-    el.replaceChildren(...(busy ? [orb("working", 20), `${busy.name} is working`] : [held]));
+    const working = whoIsWorking(b.id);
+    el.classList.toggle("busy", Boolean(working));
+    el.replaceChildren(...(working ? [orb("working", 20), working]
+      : [b.control?.controllerType && b.control.controllerType !== "none" ? `${controllerName(b)} has control` : "No controller"]));
   };
   el.repaint();
   return el;
@@ -2681,9 +2737,9 @@ function agentLine(b) {
 function agentPill(b) {
   const el = h("span", { class: "pill agent", "data-agent-busy": b.id });
   el.repaint = () => {
-    const busy = agentBusy.get(b.id);
-    el.hidden = !busy;
-    el.replaceChildren(...(busy ? [orb("working", 20), `${busy.name} is working`] : []));
+    const working = whoIsWorking(b.id);
+    el.hidden = !working;
+    el.replaceChildren(...(working ? [orb("working", 20), working] : []));
   };
   el.repaint();
   return el;
@@ -2892,7 +2948,6 @@ async function browserView(id, seq, pending) {
     if (viewer) { viewer.cancel(true); viewer = null; }
     void render();
   };
-  const agentHolds = b.control?.controllerType === "agent";
   // Served by /api/v1/status so the copy cannot drift from TALLYLAMP_HUMAN_LEASE_TTL_SEC.
   const leaseSeconds = state.status?.humanLeaseTtlSec ?? 90;
   document.title = `${b.name} · Tallylamp`;
@@ -3034,7 +3089,7 @@ async function browserView(id, seq, pending) {
       h("dt", {}, "Browser ID"), h("dd", { class: "browser-id" },
         h("span", { class: "mono" }, b.id),
         h("button", { class: "btn icon-only xs", "aria-label": "Copy browser ID", title: "Copy browser ID", onClick: () => copyBrowserId(b) }, icon(ICON_COPY))),
-      h("dt", {}, "In control"), h("dd", { "data-controller-label": "" }, controllerName(b)),
+      h("dt", {}, "In control"), controllerLabel("dd", b),
       h("dt", {}, "MCP attached"), h("dd", {}, typeof b.mcpAttached === "boolean" ? (b.mcpAttached ? "Yes" : "No") : String(b.mcpAttached ?? 0)),
       h("dt", {}, "Watching"), h("dd", {}, String(b.viewers ?? 0)),
       h("dt", {}, "Browser data"), h("dd", {}, linked ? "On its owner's computer" : b.persistent ? "Kept when stopped" : "Temporary · may be deleted when idle"),
@@ -3080,13 +3135,11 @@ async function browserView(id, seq, pending) {
         ]
       : [
           "Watching only. Nothing you click or type reaches this browser.",
-          // `human` was the only thing computed, so a browser with no controller at all fell
-          // into this branch and was told an agent had it.
           guestHolds(b)
             ? [guestControllerLabel, " has control through a guest link. Take control to cut them off, or revoke the link under Access."]
-            : agentHolds
-            ? [h("span", { "data-controller-label": "" }, controllerName(b)), " has control. Press Take control when you need the keyboard."]
-            : "Nothing has control right now. Press Take control when you need the keyboard.",
+            : [controllerLabel("span", b, () => whoIsWorking(id)
+                || (b.control?.controllerType === "agent" ? `${controllerName(b)} has control` : "Nothing has control right now")),
+              ". Press Take control when you need the keyboard."],
         ]
     ).map((line) => h("p", {}, line)),
   ) : null;
@@ -3110,7 +3163,8 @@ async function browserView(id, seq, pending) {
     // On the browser itself, not on a settings page: these controls are only ever meaningful
     // next to the thing they hand over.
     access: h("div", { class: "dsections" },
-      linked ? null : pageSection("Agents with access", "Besides its owner", loansSection(b)),
+      linked ? null : pageSection("Agents with access",
+        h("button", { class: "btn sm", onClick: () => letAgentIn(b, data.tunnels) }, "Add an agent…"), loansSection(b)),
       linked ? null : pageSection("Guest links",
         h("button", { class: "btn sm", disabled: b.savingProfile, onClick: () => shareWithGuest(b) }, "Share with a person…"), guestHost),
       pageSection("Signed-in sites", h("button", { class: "btn sm", onClick: () => addSite(b) }, "Record a site…"), sitesPanel),
@@ -3179,7 +3233,7 @@ async function browserView(id, seq, pending) {
     if (!rail.isConnected) return;
     renderRail();
     paintSettings();
-    for (const el of document.querySelectorAll("[data-controller-label]")) el.textContent = controllerName(b);
+    repaintAgentBusy(b.id);
     const fullButton = document.querySelector("[data-full-browser]");
     if (fullButton) {
       fullButton.disabled = !Boolean(b.worker ? b.worker.fullBrowser : state.status?.fullBrowser);

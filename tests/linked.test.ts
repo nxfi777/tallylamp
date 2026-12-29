@@ -375,7 +375,7 @@ describe("linked browsers", () => {
     await ext.closed;
   });
 
-  it("turns the domains a client enabled back off once the last client has gone", async () => {
+  it("turns off a domain when the last client using it has gone, and not before", async () => {
     const { token, browserId } = await pair();
     const ext = await FakeExtension.connect(token, [[1, "https://example.test/a", "A"]]);
     const rt = await ctx.browsers.ensureRunning(browserId);
@@ -394,20 +394,122 @@ describe("linked browsers", () => {
     await a.cdp.send("Page.enable", {}, a.sid);
     await a.cdp.send("Runtime.enable", {}, a.sid);
     await a.cdp.send("Runtime.disable", {}, a.sid);
+    await b.cdp.send("Network.enable", {}, b.sid);
     const disables = () => ext.calls.filter((c) => c.method.endsWith(".disable")).map((c) => c.method);
     assert.deepEqual(disables(), ["cdp:Runtime.disable"]);
 
-    // One client leaving proves nothing. The debugger attachment is shared, so turning a domain
-    // off here would take the other client's events with it.
+    // The debugger attachment is shared, so only what this client alone had on goes off. Taking
+    // Network with it would take the other client's events too.
     await a.cdp.close();
     await sleep(50);
-    assert.deepEqual(disables(), ["cdp:Runtime.disable"]);
+    assert.deepEqual(disables(), ["cdp:Runtime.disable", "cdp:Page.disable"]);
 
     await b.cdp.close();
     await sleep(50);
     // Runtime is not turned off twice: the client that enabled it had already disabled it.
-    assert.deepEqual(disables().slice(1).sort(), ["cdp:Network.disable", "cdp:Page.disable"]);
+    assert.deepEqual(disables(), ["cdp:Runtime.disable", "cdp:Page.disable", "cdp:Network.disable"]);
 
+    ext.close();
+    await ext.closed;
+  });
+
+  /** One more CDP client on tab 1, with a readable log of the scripting and debugger events it got. */
+  const joinTab = async (browserId: string) => {
+    const rt = await ctx.browsers.ensureRunning(browserId);
+    const heard: string[] = [];
+    const cdp = new CdpClient(await browserWsUrl(rt.cdpUrl));
+    cdp.onEvent = (method, params, sessionId) => {
+      const p = params as { context?: { id: number }; args?: Array<{ value: string }>; url?: string; sourceMapURL?: string; sessionId?: string };
+      const where = sessionId === "CHILD1" ? "in the frame, " : "";
+      if (method === "Runtime.executionContextCreated") heard.push(`${where}context ${p.context!.id}`);
+      if (method === "Runtime.consoleAPICalled") heard.push(`${where}says ${p.args![0]!.value}`);
+      if (method === "Debugger.scriptParsed") heard.push(`script ${p.url}${p.sourceMapURL ? ` with ${p.sourceMapURL}` : ""}`);
+      if (method === "Target.attachedToTarget" && p.sessionId === "CHILD1") heard.push("a frame");
+    };
+    await cdp.connect();
+    const sid = ((await cdp.send("Target.attachToTarget", { targetId: "TARGET1", flatten: true })) as { sessionId: string }).sessionId;
+    return { cdp, sid, heard: () => heard.splice(0) };
+  };
+  const context = (id: number) => ({ context: { id, uniqueId: `u${id}`, origin: "https://example.test", name: "" } });
+  const says = (value: string) => ({ type: "log", args: [{ type: "string", value }], executionContextId: 1 });
+  let scripts = 0;
+  const script = (url: string, sourceMapURL = "") => ({ scriptId: String(++scripts), url, sourceMapURL, stackTrace: { callFrames: [] } });
+
+  it("tells a second client on a tab what the page already had, once", async () => {
+    // Chrome says these once per attachment, and every client is behind the same one. The second
+    // agent on a tab could read it, but its clicks waited for a context it had never heard of,
+    // and an error on the page reached it without a stack trace.
+    const { token, browserId } = await pair();
+    const ext = await FakeExtension.connect(token, [[1, "https://example.test/a", "A"]]);
+    const emit = async (...events: Array<[method: string, params: Record<string, unknown>]>) => {
+      for (const [method, params] of events) ext.emit({ event: "cdp", tabId: 1, method, params });
+      await sleep(50);
+    };
+    const a = await joinTab(browserId), b = await joinTab(browserId);
+    for (const domain of ["Runtime", "Debugger"]) await a.cdp.send(`${domain}.enable`, {}, a.sid);
+    await emit(["Runtime.executionContextCreated", context(1)], ["Runtime.executionContextCreated", context(2)],
+      ["Runtime.executionContextDestroyed", { executionContextId: 2 }],
+      ["Debugger.scriptParsed", script("app.js", "app.js.map")], ["Debugger.scriptParsed", script("dev.js", `data:${"x".repeat(5000)}`)],
+      ["Debugger.scriptParsed", script("pptr:evaluate")], ["Debugger.scriptParsed", script("")]);
+    assert.equal(a.heard().length, 6, "the first hears all of it as it happens");
+    assert.deepEqual(b.heard(), [], "it has turned nothing on");
+
+    await b.cdp.send("Runtime.enable", {}, b.sid);
+    assert.deepEqual(b.heard(), ["context 1"], "what is still there, before the reply");
+    await b.cdp.send("Debugger.enable", {}, b.sid);
+    assert.deepEqual(b.heard(), ["script app.js with app.js.map", "script dev.js"], "the page's own, without a map of any size");
+    await b.cdp.send("Runtime.enable", {}, b.sid);
+    await emit(["Runtime.consoleAPICalled", says("late")]);
+    assert.deepEqual([a.heard(), b.heard()], [["says late"], ["says late"]], "nothing twice, to either");
+
+    // A new document. What the old one had went with it.
+    await emit(["Runtime.executionContextsCleared", {}], ["Runtime.executionContextCreated", context(3)], ["Debugger.scriptParsed", script("next.js")]);
+    a.heard(); b.heard();
+    const c = await joinTab(browserId);
+    for (const domain of ["Runtime", "Debugger"]) await c.cdp.send(`${domain}.enable`, {}, c.sid);
+    assert.deepEqual(c.heard(), ["context 3", "script next.js"]);
+
+    // One client turning a domain off must not silence the others.
+    await a.cdp.send("Runtime.disable", {}, a.sid);
+    await emit(["Runtime.consoleAPICalled", says("still here")]);
+    assert.deepEqual([a.heard(), b.heard(), c.heard()], [[], ["says still here"], ["says still here"]]);
+    assert.equal(ext.calls.some((call) => call.method === "cdp:Runtime.disable"), false);
+
+    for (const client of [a, b, c]) await client.cdp.close();
+    ext.close();
+    await ext.closed;
+  });
+
+  it("passes on the frames a page already has, which Chrome announces before it answers", async () => {
+    const { token, browserId } = await pair();
+    const ext = await FakeExtension.connect(token, [[1, "https://example.test/a", "A"]]);
+    const frame = { sessionId: "CHILD1", targetInfo: { targetId: "FRAME1", type: "iframe", url: "https://pay.example.test/" }, waitingForDebugger: false };
+    ext.intercept = (call) => {
+      if (call.method === "cdp:Target.setAutoAttach") ext.emit({ event: "cdp", tabId: 1, method: "Target.attachedToTarget", params: frame });
+      return false;
+    };
+    const attach = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
+    const a = await joinTab(browserId), b = await joinTab(browserId);
+    await a.cdp.send("Target.setAutoAttach", attach, a.sid);
+    assert.deepEqual(a.heard(), ["a frame"]);
+    assert.deepEqual(b.heard(), []);
+
+    // The second client gets the frame when it asks, and the frame's contexts like the page's.
+    await b.cdp.send("Target.setAutoAttach", attach, b.sid);
+    await a.cdp.send("Runtime.enable", {}, "CHILD1");
+    ext.emit({ event: "cdp", tabId: 1, sessionId: "CHILD1", method: "Runtime.executionContextCreated", params: context(5) });
+    await sleep(50);
+    await b.cdp.send("Runtime.enable", {}, "CHILD1");
+    assert.deepEqual([a.heard(), b.heard()], [["in the frame, context 5"], ["a frame", "in the frame, context 5"]]);
+
+    // It stays attached until nobody wants the page's frames any more.
+    const stops = () => ext.calls.filter((c) => c.method === "cdp:Target.setAutoAttach" && (c.params.params as { autoAttach: boolean }).autoAttach === false).length;
+    await a.cdp.close();
+    await sleep(50);
+    assert.equal(stops(), 0);
+    await b.cdp.close();
+    await sleep(50);
+    assert.equal(stops(), 1);
     ext.close();
     await ext.closed;
   });

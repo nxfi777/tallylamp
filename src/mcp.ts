@@ -6,7 +6,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
+  ErrorCode,
   ListToolsRequestSchema,
+  McpError,
   isInitializeRequest,
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
@@ -37,7 +39,8 @@ import {
   type RequestRow,
 } from "./lending.js";
 import { reportSiteAccess } from "./site-access.js";
-import { agentDesktop } from "./agent-desktop.js";
+import { agentDesktop, authorizeAgentDesktop } from "./agent-desktop.js";
+import { ago, called, TabSharing, type Seat } from "./tab-sharing.js";
 import { exited } from "./chrome.js";
 import { readPidLimit } from "./host-limits.js";
 import { LINKED_BRIDGE_THREADS } from "./linked-bridge.js";
@@ -73,6 +76,9 @@ export const MUTATING_TOOLS = new Set([
   "emulate",
   "resize_page",
   "evaluate_script",
+  // Both reload the page, and the audit emulates another device while it runs.
+  "performance_start_trace",
+  "lighthouse_audit",
   // The extension tools change what runs in the browser, not just the page. Triggering an action
   // is a click on the toolbar; installing, removing and reloading are in GRANT_NEVER as well.
   "trigger_extension_action",
@@ -124,6 +130,15 @@ const GRANT_NEVER = new Set([
   "reload_extension",
 ]);
 
+/**
+ * Mutating tools that leave the page alone. select_page only moves this session's own pointer,
+ * and brings a tab forward when asked to, so it neither takes a tab nor needs one to be free.
+ */
+const NOT_IN_A_TAB = new Set(["select_page"]);
+
+/** The bridge's own tools that the gateway uses and agents are not offered. */
+const GATEWAY_ONLY = new Set(["get_tab_id"]);
+
 /** chrome-devtools-mcp's extension tools. Only a bridge started with extensions has them. */
 const EXTENSION_TOOLS = new Set(["list_extensions", "install_extension", "uninstall_extension", "reload_extension", "trigger_extension_action"]);
 
@@ -138,7 +153,9 @@ export function bridgeReachesExtensions(row: Pick<BrowserRow, "kind" | "extensio
 
 const MCP_INSTRUCTIONS = `Tallylamp runs persistent headed Chrome with Chrome DevTools MCP tools, a live viewer, and human takeover. It does not simulate human mouse paths or guarantee that websites will accept automation.
 
-When agents share this connection, pass your browserId on EVERY browser tool call, including page selection, snapshots, actions, and recording start/stop. Explicit browserId calls run independently and do not change the session default. tallylamp_create_browser and tallylamp_use_browser still change that shared default for older clients. Keep the ID returned for your browser; never rely on another agent leaving the default unchanged. After reconnecting, pass browserId again. Browser IDs select a target, not an identity or permission. Agents sharing one browser also share that browser's page-selection state within this connection.
+When agents share this connection, pass your browserId on EVERY browser tool call, including page selection, snapshots, actions, and recording start/stop. Explicit browserId calls run independently and do not change the session default. tallylamp_create_browser and tallylamp_use_browser still change that shared default for older clients. Keep the ID returned for your browser; never rely on another agent leaving the default unchanged. After reconnecting, pass browserId again. Browser IDs select a target, not an identity or permission.
+
+Several agents can work in one browser at the same time, each in a tab of its own. Open yours with new_page and pass its pageId on every call, including recording start/stop. A tab is yours once you act in it, until you leave it alone for 3 minutes. list_pages marks the tabs other agents are using: you can read those, but acting in one is refused with tab_in_use. Page numbers belong to your connection, so never pass one to another agent or use one it gave you. Agents on this same connection count as one agent here, so nothing keeps them apart except each passing its own pageId, and their calls to one browser run one after another. All tabs share the browser's logins: do not sign out or switch accounts while others are working. A person taking control pauses every agent.
 
 A failed HTTP fetch is not proof that a website is inaccessible. If a fetch returns 401/403, a login page, or a browser challenge, try browser access before reporting a blocker. When saved authentication or human assistance may be needed, call tallylamp_list_browsers and reuse a suitable accessible profile with tallylamp_use_browser, or call tallylamp_create_browser if none fits. Match the project, purpose, and intended account. Open and inspect the page first; sign-in may not be needed. If sign-in, 2FA, or a CAPTCHA requires the user, request human takeover of the named browser and stop automated input until they return control. Then inspect the page before continuing. Do not promise that sign-in will resolve every block, attempt to bypass a challenge, or circumvent access restrictions.
 
@@ -287,7 +304,7 @@ export const LIFECYCLE_TOOLS: Tool[] = [
   {
     name: "tallylamp_use_browser",
     description:
-      "Bind this MCP session to an accessible existing browser. Prefer reuse over creating a fresh browser or asking the user to sign in again. Its persistent profile is already saved; no template is needed. Check the current page and intended account before relying on saved access. Subsequent chrome-devtools tools drive that browser.",
+      "Bind this MCP session to an accessible existing browser. Prefer reuse over creating a fresh browser or asking the user to sign in again. Its persistent profile is already saved; no template is needed. Check the current page and intended account before relying on saved access. Subsequent chrome-devtools tools drive that browser. Another agent may be working in it already: that does not stop you, but open a tab of your own with new_page rather than using one of theirs.",
     inputSchema: {
       type: "object",
       required: ["browserId"],
@@ -315,8 +332,9 @@ export const LIFECYCLE_TOOLS: Tool[] = [
       properties: {
         targetId: {
           type: "string",
-          description: "Page to record. Defaults to the most recently navigated page, which is normally the one you are driving.",
+          description: "Chrome's own id for the page to record. Prefer pageId, which is the number list_pages gives you.",
         },
+        pageId: { type: "number", description: "Page to record, by its list_pages number. Defaults to the page of your latest call. Agents on one connection should always pass it." },
         maxFrames: { type: "number", description: "Frames to keep. Default 12, max 30." },
         maxSeconds: {
           type: "number",
@@ -349,11 +367,14 @@ export const LIFECYCLE_TOOLS: Tool[] = [
       "End the recording and return its frames as images, each with the milliseconds elapsed since " +
       "recording began. Also reports how many frames were decimated and which limit stopped the " +
       "capture, so a truncated recording cannot be mistaken for a complete one.",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: {
+      type: "object",
+      properties: { pageId: { type: "number", description: "The page you started recording. Needed only when this connection has more than one recording running." } },
+    },
   },
   {
     name: "tallylamp_stop_browser",
-    description: "Stop the Chrome process for a browser. Persistent profiles are kept. Prefer this to deletion for routine cleanup so the browser can be reused later.",
+    description: "Stop the Chrome process for a browser. Persistent profiles are kept. Prefer this to deletion for routine cleanup so the browser can be reused later. Refused while another agent is working in it.",
     inputSchema: {
       type: "object",
       required: ["browserId"],
@@ -393,7 +414,7 @@ export const LIFECYCLE_TOOLS: Tool[] = [
           type: "string",
           enum: ["read", "control"],
           description:
-            "How much you need. \"read\" lets you bind and call list_pages, take_snapshot, take_screenshot, list_console_messages, list_network_requests and their get_* companions, and tallylamp_select_page -- enough to read any page in the browser, and nothing that changes one. \"control\" adds navigating, clicking, typing and scripting. Ask for read when reading is what you need: it is far more likely to be approved, and it does not take control away from whoever is using the browser. Default: read for an operator-owned browser, control for an agent-owned one.",
+            "How much you need. \"read\" lets you bind and call list_pages, take_snapshot, take_screenshot, list_console_messages, list_network_requests and their get_* companions, and tallylamp_select_page -- enough to read any page in the browser, and nothing that changes one. \"control\" adds navigating, clicking, typing and scripting. Ask for read when reading is what you need: it is far more likely to be approved. Neither takes the browser away from whoever is using it: with control you work beside them, in a tab of your own. Default: read for an operator-owned browser, control for an agent-owned one.",
         },
         reason: { type: "string", description: "What you need it for, in a sentence. Whoever decides reads this, and on an operator-owned browser that is a person; a request with no reason is usually declined." },
         maxWaitSec: { type: "number", description: "Give up after this long. Capped by the server." },
@@ -411,7 +432,8 @@ export const LIFECYCLE_TOOLS: Tool[] = [
   {
     name: "tallylamp_answer_request",
     description:
-      "Grant or deny a request for a browser you own. Denying with etaSec tells the requester when to come " +
+      "Grant or deny a request for a browser you own. You keep the browser after granting: the other agent works " +
+      "beside you in tabs of its own, with the same logins. Denying with etaSec tells the requester when to come " +
       "back, which is the one estimate you know better than the server does. Granting with a lower access " +
       "level than was asked for is an answer in its own right: it gives the requester what it can safely " +
       "have instead of nothing.",
@@ -521,7 +543,7 @@ export const LIFECYCLE_TOOLS: Tool[] = [
   },
   {
     name: "tallylamp_revoke_grant",
-    description: "Take back a browser you lent. The borrower loses access immediately.",
+    description: "Take back a browser you lent. The borrower loses access immediately. You do not need this to keep working: you and the borrower can both use the browser, each in your own tab.",
     inputSchema: {
       type: "object",
       required: ["browserId", "granteeId"],
@@ -668,7 +690,7 @@ async function harvestManifest(): Promise<Tool[]> {
       (async () => {
         await client.connect(transport);
         const listed = await client.listTools();
-        return listed.tools as Tool[];
+        return (listed.tools as Tool[]).filter((tool) => !GATEWAY_ONLY.has(tool.name));
       })(),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error(`manifest harvest timed out after ${MANIFEST_TIMEOUT_MS}ms`)), MANIFEST_TIMEOUT_MS);
@@ -684,7 +706,17 @@ async function harvestManifest(): Promise<Tool[]> {
 type BrowserBinding = {
   browserId: string;
   access: GrantAccess;
+  /** Which tabs this session is working in, and whom it has been told about. */
+  seat: Seat;
+  /** Tab id by page number. The bridge never gives a number to a second page. */
+  pageTabs: Map<number, string>;
+  /** The page of the latest call, which is the one a recording means when it names none. */
+  lastPage?: number;
   child?: { client: Client; transport: Transport; workerId?: string; bridgeId?: string };
+  /** The pages, from the first thing the bridge was asked. Nothing else is sent before: see `answers`. */
+  firstAnswer?: Promise<unknown>;
+  /** That was waited for once and did not come, so the next call does not wait as long. */
+  late?: boolean;
   ready?: Promise<void>;
   attached: boolean;
   closed: boolean;
@@ -700,6 +732,7 @@ type BrowserCall = {
 type Session = {
   id: string;
   principal: Principal;
+  openedAt: number;
   lastSeenAt: number;
   transport: StreamableHTTPServerTransport;
   server: Server;
@@ -731,8 +764,39 @@ export function navigationOutcome(result: unknown): { outcome: "ok" | "aborted" 
   return { outcome: "other" };
 }
 
+type Page = { id: number; url?: string; selected?: boolean; note?: string };
+
+/** The pages a result lists. The bridge puts them there whenever a call could have changed them. */
+function pagesIn(result: unknown): Page[] {
+  const pages = (result as { structuredContent?: { pages?: unknown } } | undefined)?.structuredContent?.pages;
+  return Array.isArray(pages) ? (pages as Page[]) : [];
+}
+
+/** Add a note. Some clients show a result's structured content and nothing else, so it goes in both. */
+function withNote<T>(result: T, text: string): T {
+  const r = result as { content?: Array<{ type: string; text?: string }>; structuredContent?: { tallylamp?: string[] } };
+  if (!Array.isArray(r.content)) return result;
+  return {
+    ...r,
+    content: [...r.content, { type: "text", text }],
+    ...(r.structuredContent ? { structuredContent: { ...r.structuredContent, tallylamp: [...(r.structuredContent.tallylamp ?? []), text] } } : {}),
+  } as T;
+}
+
+const nameList = (names: string[]): string => {
+  const unique = [...new Set(names)];
+  return unique.length < 2 ? (unique[0] ?? "") : `${unique.slice(0, -1).join(", ")} and ${unique.at(-1)}`;
+};
+
 export class McpGateway {
   private sessions = new Map<string, Session>();
+  private readonly tabs = new TabSharing((browserId, session) => {
+    try {
+      return this.bindLevel(session.principal as Principal, this.browsers.row(browserId)) === "control";
+    } catch {
+      return false; // its access was taken back, or the browser is gone
+    }
+  });
 
   constructor(private browsers: BrowserManager) {
     // Wired here rather than at the call site so no entry point can forget it: stopping or
@@ -796,7 +860,7 @@ export class McpGateway {
       { capabilities: { tools: { listChanged: true } }, instructions: MCP_INSTRUCTIONS },
     );
     const session: Session = {
-      id, principal, transport, server, lastSeenAt: Date.now(),
+      id, principal, transport, server, openedAt: Date.now(), lastSeenAt: Date.now(),
       bindings: new Map(), noticesSeen: new Map(), closed: false,
     };
     this.sessions.set(id, session);
@@ -895,7 +959,7 @@ export class McpGateway {
         // After bindLevel, so the refusal tells nothing about a browser the caller cannot use.
         const unreachable = forwarded ? this.extensionRefusal(row, name, args) : null;
         if (unreachable) return this.toolError(unreachable);
-        if (forwarded || name === "tallylamp_select_page") {
+        if (forwarded || name === "tallylamp_select_page" || args.pageId !== undefined) {
           try {
             binding = await this.getBinding(session, row, access);
           } catch (error) {
@@ -904,6 +968,8 @@ export class McpGateway {
             }
             throw error;
           }
+          if (!(await this.answers(binding))) throw this.noAnswer(row, name);
+          this.assertBindingOpen(session, binding);
           context.child = binding.child;
           // Grants may be revoked, and human control may start, while a bridge connects.
           this.bindLevel(context.principal, this.browsers.row(target));
@@ -923,7 +989,9 @@ export class McpGateway {
             return this.withPendingRequests({ ...context, browserId: defaultBrowser }, lifecycle);
           } catch { /* the former default is no longer accessible */ }
         }
-        return McpGateway.UNBOUND_OK.has(name) ? lifecycle : this.withPendingRequests(context, lifecycle);
+        if (McpGateway.UNBOUND_OK.has(name)) return lifecycle;
+        const bound = context.browserId ? session.bindings.get(context.browserId) : undefined;
+        return this.withPendingRequests(context, this.withCompany(bound, lifecycle));
       }
       if (!context.browserId || !context.child) {
         // A browser that was stopped to make room, or broke and could not be restarted, used to
@@ -954,6 +1022,7 @@ export class McpGateway {
           ],
         };
       }
+      const tab = binding ? await this.enterTab(binding, name, args) : null;
       // The bridge hands Chrome a path on this host. Chrome on a worker reads its own disk, so
       // the files go there first, to a path that is the same on both (workers.ts, stageUploads).
       // The bridge's answer names the path it was given, so each copy's path is put back to the
@@ -986,6 +1055,11 @@ export class McpGateway {
       logToolActivity(context.browserId, name, context.principal);
       const bound = context.browserId;
       const { browserId: _routingId, ...forwardedArgs } = args;
+      // A tab opened in front would cover the one a person is watching another agent work in, and
+      // close whatever extension popup that agent has open. Tabs behind still load and draw.
+      if (name === "new_page" && args.background === undefined && binding && this.tabs.others(bound, session).length) {
+        forwardedArgs.background = true;
+      }
       const child = context.child;
       const result = child.workerId && child.bridgeId
         ? await this.browsers.workers.callLinkedTool({ client: child.client, workerId: child.workerId, bridgeId: child.bridgeId }, name, forwardedArgs, () => {
@@ -1007,10 +1081,148 @@ export class McpGateway {
         const { outcome, url } = navigationOutcome(result);
         this.browsers.noteNavigation(bound, outcome, url ?? (typeof args.url === "string" ? args.url : undefined));
       }
-      return this.withPendingRequests(context, result);
+      if (!binding) return this.withPendingRequests(context, result);
+      await this.leaveTab(binding, name, forwardedArgs, tab, result);
+      return this.withPendingRequests(context, this.withCompany(binding, await this.markPages(binding, result)));
     } catch (error) {
       return this.toolError(error);
     }
+  }
+
+  /**
+   * The tab behind one of this bridge's page numbers. Each bridge numbers the pages for itself,
+   * so page 2 here can be page 5 to another agent. Null when the bridge cannot say, which leaves
+   * the tab unguarded rather than the agent stuck.
+   *
+   * `before` names the call that is waiting to run there. A bridge that is only busy has to be
+   * waited for then, and one that stays busy is a reason not to run it.
+   */
+  private async tabOf(binding: BrowserBinding, pageId: number, before?: string): Promise<string | null> {
+    const known = binding.pageTabs.get(pageId);
+    if (known || !binding.child) return known ?? null;
+    try {
+      const out = await binding.child.client.callTool({ name: "get_tab_id", arguments: { pageId } }, undefined, before ? {} : { timeout: 10_000 });
+      const id = (out.structuredContent as { tabId?: unknown } | undefined)?.tabId;
+      if (typeof id !== "string" || !id) return null;
+      binding.pageTabs.set(pageId, id);
+      return id;
+    } catch (e) {
+      if (before && e instanceof McpError && e.code === ErrorCode.RequestTimeout) {
+        throw Err.browserUnavailable(`Earlier calls on this connection are still running in this browser, so ${before} was not run. Retry when they have finished.`);
+      }
+      log.debug("mcp could not name a tab", { browser: binding.browserId, pageId, error: (e as Error).message });
+      return null;
+    }
+  }
+
+  /**
+   * Before a page tool runs: keep this session out of a tab another agent is working in, and
+   * note the tab as its own when it acts there. Returns the tab the call is about, if any.
+   */
+  private async enterTab(binding: BrowserBinding, name: string, args: Record<string, unknown>): Promise<string | null> {
+    const { seat, browserId } = binding;
+    seat.calledAt = seat.seenAt = Date.now();
+    if (typeof args.pageId === "number") binding.lastPage = args.pageId;
+    if (binding.access !== "control") return null;
+    if (name === "resize_page") {
+      const others = this.tabs.others(browserId, seat.session);
+      if (others.length) {
+        throw Err.othersAtWork(`resize_page changes the window every tab is in, and ${this.names(others, seat)} ${others.length > 1 ? "are" : "is"} working in this browser too. Use emulate with a viewport: it changes only your page.`);
+      }
+    }
+    if (typeof args.pageId !== "number") return null;
+    const tab = await this.tabOf(binding, args.pageId, name);
+    if (!tab) return null;
+    if (!MUTATING_TOOLS.has(name) || NOT_IN_A_TAB.has(name)) {
+      this.tabs.look(tab, seat);
+      return tab;
+    }
+    const other = this.tabs.take(browserId, tab, seat);
+    if (other) {
+      throw Err.tabInUse(
+        `Page ${args.pageId} is in use by ${called(other.session, seat.session)}, last active ${ago(Date.now() - (other.tabs.get(tab)?.seenAt ?? other.seenAt))}, so ${name} was not run. ` +
+          `Open a tab of your own with new_page and pass its pageId, or use a page list_pages does not mark as in use. ` +
+          `You can still read page ${args.pageId} with take_snapshot or take_screenshot.`,
+      );
+    }
+    return tab;
+  }
+
+  /** After it ran: whose tab is whose now, and whether a different one is in front. */
+  private async leaveTab(binding: BrowserBinding, name: string, args: Record<string, unknown>, tab: string | null, result: unknown): Promise<void> {
+    const { seat, browserId } = binding;
+    if (name === "new_page") {
+      // The bridge selects the page it opened, and lists it only once it has loaded.
+      const opened = pagesIn(result).find((page) => page.selected)?.id;
+      if (opened !== undefined) {
+        binding.lastPage = opened;
+        const own = await this.tabOf(binding, opened);
+        if (own) this.tabs.take(browserId, own, seat);
+      }
+    }
+    if (name === "close_page" && tab && !pagesIn(result).some((page) => page.id === args.pageId)) {
+      seat.tabs.delete(tab);
+      binding.pageTabs.delete(args.pageId as number);
+      if (binding.lastPage === args.pageId) binding.lastPage = undefined;
+    }
+    this.tabs.done(tab, seat);
+    if ((name === "new_page" && args.background !== true) || (name === "select_page" && args.bringToFront === true) || name === "close_page") {
+      this.tabs.changedFront(browserId, seat.session);
+    }
+  }
+
+  /** Say which of the listed pages another agent is using. Costs nothing while there is no other. */
+  private async markPages<T>(binding: BrowserBinding, result: T): Promise<T> {
+    const { seat, browserId } = binding;
+    const pages = pagesIn(result);
+    if (!pages.length || !this.tabs.shared(browserId, seat.session)) return result;
+    const notes = new Map<number, string>();
+    await Promise.all(pages.map(async ({ id }) => {
+      const tab = await this.tabOf(binding, id);
+      const note = tab && this.tabs.mark(browserId, tab, seat.session);
+      if (note) notes.set(id, note);
+    }));
+    if (!notes.size) return result;
+    const r = result as { content?: Array<{ type: string; text?: string }>; structuredContent?: Record<string, unknown> };
+    return {
+      ...r,
+      content: r.content?.map((c) => c.type !== "text" || !c.text?.includes("## Pages") ? c : {
+        ...c,
+        text: c.text.split("\n").map((line) => {
+          const note = notes.get(Number(/^(\d+): /.exec(line)?.[1]));
+          return note ? `${line} [${note}]` : line;
+        }).join("\n"),
+      }),
+      structuredContent: { ...r.structuredContent, pages: pages.map((page) => notes.has(page.id) ? { ...page, note: notes.get(page.id)! } : page) },
+    } as T;
+  }
+
+  private names(others: Seat[], me: Seat): string {
+    return nameList(others.map((other) => called(other.session, me.session)));
+  }
+
+  /** Tell a session, once each, about the other agents working in its browser. */
+  private withCompany<T>(binding: BrowserBinding | undefined, result: T): T {
+    if (!binding || binding.closed || binding.access !== "control") return result;
+    const others = this.tabs.meet(binding.browserId, binding.seat);
+    if (!others.length) return result;
+    return withNote(result,
+      `[tallylamp] ${this.names(others, binding.seat)} ${others.length > 1 ? "are" : "is"} also working in this browser. ` +
+        `Work in a tab of your own: open one with new_page if you have not, and pass its pageId on every call. ` +
+        `list_pages marks the tabs other agents are using. You can read those, but not act in them.`);
+  }
+
+  /** Refuse what would end another agent's work. The administrator can still do it from the dashboard. */
+  private assertAlone(session: Session, row: BrowserRow, what: string): void {
+    const others = this.tabs.others(row.id, session);
+    if (!others.length) return;
+    const last = Math.min(...others.map((other) => Date.now() - other.seenAt));
+    throw Err.othersAtWork(
+      `${nameList(others.map((other) => called(other.session, session)))} ${others.length > 1 ? "are" : "is"} also working in this browser (last call ${ago(last)}), and ${what} would interrupt that. ` +
+        (row.kind === "linked"
+          ? "Leave it as it is. If you only wanted to finish up, you are done: the tabs stay shared for the other agent."
+          : "Leave it as it is. If you only wanted to clean up, you are done: it stops by itself when nobody is using it."),
+    );
   }
 
   /**
@@ -1143,10 +1355,7 @@ export class McpGateway {
     const r = result as { content?: Array<{ type: string; text?: string }> };
     if (!Array.isArray(r.content)) return result;
     seen.set(id, fresh[fresh.length - 1]!.seq);
-    return {
-      ...r,
-      content: [...r.content, { type: "text", text: fresh.map((n) => `[tallylamp] ${n.text}`).join("\n") }],
-    } as T;
+    return withNote(result, fresh.map((n) => `[tallylamp] ${n.text}`).join("\n"));
   }
 
   private withLendingInbox<T>(session: BrowserCall, result: T): T {
@@ -1167,19 +1376,10 @@ export class McpGateway {
         `- ${w.requester_name ?? w.requester_id} wants ${grantAccess(w)} access ` +
         `(requestId ${w.id})${w.reason ? `: ${w.reason}` : ""}`,
     );
-    return {
-      ...r,
-      content: [
-        ...r.content,
-        {
-          type: "text",
-          text:
-            `[tallylamp] ${waiting.length} agent(s) are asking to borrow this browser:\n${lines.join("\n")}\n` +
-            `Answer with tallylamp_answer_request when you are done with it, or ignore this -- ` +
-            `an unanswered request expires by itself and nothing is blocked while you work.`,
-        },
-      ],
-    } as T;
+    return withNote(result,
+      `[tallylamp] ${waiting.length} agent(s) are asking to borrow this browser:\n${lines.join("\n")}\n` +
+        `Answer with tallylamp_answer_request, or ignore this -- an unanswered request expires by ` +
+        `itself. You keep the browser either way: an agent you let in works in its own tabs, beside you.`);
   }
 
   /**
@@ -1188,7 +1388,7 @@ export class McpGateway {
    * target independently at its own resolution, so this cannot disturb a human watching the
    * same browser.
    */
-  private async callScreencast(session: BrowserCall, name: string, args: Record<string, unknown>) {
+  private async callScreencast(owner: Session, session: BrowserCall, name: string, args: Record<string, unknown>) {
     if (!session.browserId) {
       return {
         isError: true,
@@ -1197,13 +1397,26 @@ export class McpGateway {
     }
     const id = session.browserId;
     try {
+      const binding = owner.bindings.get(id);
+      const tabFor = async (pageId: number) => {
+        const tab = binding ? await this.tabOf(binding, pageId) : null;
+        if (!tab && args.pageId !== undefined) throw Err.invalid(`there is no page ${pageId} to record; call list_pages for the pages there are`);
+        return tab ?? undefined;
+      };
+      if (args.pageId !== undefined && typeof args.pageId !== "number") throw Err.invalid("pageId must be a number from list_pages");
       if (name === "tallylamp_screencast_start") {
         const rt = await this.browsers.ensureRunning(id);
         this.bindLevel(session.principal, this.browsers.row(id));
         const refused = this.guardGrant(session, name, false);
         if (refused) return refused;
         if (this.browsers.isHumanControlled(id)) throw Err.humanControlling();
-        const started = await startCapture(id, rt.cdpUrl, args as CaptureOptions);
+        // The page this agent is on, never just the newest one: that can be another agent's.
+        const page = (args.pageId as number | undefined) ?? (args.targetId === undefined ? binding?.lastPage : undefined);
+        if (page === undefined && args.targetId === undefined && this.tabs.others(id, owner).length) {
+          throw Err.invalid("another agent is working in this browser too, so say which page to record: pass your pageId");
+        }
+        const tabId = page === undefined ? undefined : await tabFor(page);
+        const started = await startCapture(id, rt.cdpUrl, { ...(args as CaptureOptions), tabId }, owner.id);
         logToolActivity(id, "screencast_start", session.principal);
         this.browsers.touch(id);
         return {
@@ -1222,7 +1435,7 @@ export class McpGateway {
           ],
         };
       }
-      const result = await stopCapture(id);
+      const result = await stopCapture(id, owner.id, args.pageId === undefined ? undefined : await tabFor(args.pageId as number));
       logToolActivity(id, "screencast_stop", session.principal);
       this.browsers.touch(id);
       const summary = {
@@ -1319,7 +1532,17 @@ export class McpGateway {
         if (!id) throw Err.invalid("pass browserId or bind a browser first");
         // The target can differ from the binding: authorization and the human guard live
         // inside agentDesktop and are checked again throughout the native operation.
-        const { image, ...dimensions } = await agentDesktop(this.browsers, p, id, args, name === "tallylamp_desktop_screenshot");
+        const looking = name === "tallylamp_desktop_screenshot";
+        const lookedAt = Date.now();
+        if (!looking) {
+          authorizeAgentDesktop(this.browsers, p, id);
+          // There is one mouse and one keyboard, and they go to whatever is in front.
+          const mover = this.tabs.blindTo(id, session);
+          if (mover) throw Err.othersAtWork(`${called(mover, session)} changed what is in front since your last tallylamp_desktop_screenshot, so this could land in the wrong place. Take a new screenshot, check what is in front, then act.`);
+        }
+        const { image, ...dimensions } = await agentDesktop(this.browsers, p, id, args, looking);
+        if (looking) this.tabs.looked(id, session, lookedAt);
+        else this.tabs.changedFront(id, session);
         logToolActivity(id, name, p);
         return { content: [
           { type: "text" as const, text: JSON.stringify({ browserId: id, ...dimensions, ...(image ? {} : { performed: args.action, note: "Inspect a new desktop screenshot to confirm the result." }) }) },
@@ -1364,7 +1587,10 @@ export class McpGateway {
           content: [
             {
               type: "text",
-              text: JSON.stringify(rows.map((r) => ({ ...this.browsers.publicView(r), lentToMe: r.lentToMe }))),
+              text: JSON.stringify(rows.map((r) => {
+                const others = this.tabs.others(r.id, session).map((other) => called(other.session, session));
+                return { ...this.browsers.publicView(r), lentToMe: r.lentToMe, ...(others.length ? { othersAtWork: [...new Set(others)] } : {}) };
+              })),
             },
           ],
         };
@@ -1423,6 +1649,8 @@ export class McpGateway {
         if (args.name !== undefined && typeof args.name !== "string") throw Err.invalid("name must be a string");
         if (args.profileId !== undefined && typeof args.profileId !== "string") throw Err.invalid("profileId must be a string");
         const wasBound = session.bindings.has(browserId);
+        this.bindLevel(p, this.browsers.row(browserId));
+        this.assertAlone(session, this.browsers.row(browserId), "saving it closes Chrome for a moment, which");
         const saved = await this.browsers.saveProfile(browserId, p, {
           name: args.name as string | undefined, metadata: args.metadata,
           asNew: name === "tallylamp_save_profile" && args.asNew === true,
@@ -1437,7 +1665,7 @@ export class McpGateway {
         return { content: [{ type: "text", text: JSON.stringify({ ...saved, ...(bindingError ? { bindingError, note: "Profile saved. Reconnect with tallylamp_use_browser before continuing." } : {}) }) }] };
       }
       if (name === "tallylamp_screencast_start" || name === "tallylamp_screencast_stop") {
-        return await this.callScreencast(context, name, args);
+        return await this.callScreencast(session, context, name, args);
       }
       if (name === "tallylamp_request_browser") {
         const out = requestBrowser(this.browsers, p, {
@@ -1461,7 +1689,7 @@ export class McpGateway {
                   `request: this one keeps its place. Check back by calling this tool again with the same ` +
                   `browserId, or tallylamp_list_requests. If you cannot wait, say plainly that you are ` +
                   `waiting on the operator to approve access.`
-                : `Queued. Sleep ${out.retryAfterSec}s and ask again with the same browserId; your place is kept either way. If you cannot sleep, stop and say the browser is busy, or create your own.`
+                : `Queued. Sleep ${out.retryAfterSec}s and ask again with the same browserId; your place is kept either way. If you cannot sleep, stop and say you are waiting for its owner to answer, or create your own.`
               : "Not available. Create your own browser instead.";
         return { content: [{ type: "text", text: JSON.stringify({ ...out, note }) }] };
       }
@@ -1633,6 +1861,7 @@ export class McpGateway {
         // future caller that skips the gateway would take, and stopping somebody else's
         // browser is not a mistake worth discovering in production.
         this.browsers.assertNotBorrowed(p, row, "stopping a browser");
+        this.assertAlone(session, row, row.kind === "linked" ? "handing its tabs back" : "stopping it");
         await this.browsers.stop(id);
         // The bridge is a ~186 MB Node process; a stopped browser must not keep one alive.
         await this.releaseBrowser(id);
@@ -1640,6 +1869,9 @@ export class McpGateway {
       }
       if (name === "tallylamp_delete_browser") {
         const id = String(args.browserId ?? context.browserId ?? "");
+        const row = this.browsers.row(id);
+        this.bindLevel(p, row);
+        this.assertAlone(session, row, "deleting it");
         await this.browsers.destroy(id, p);
         await this.releaseBrowser(id);
         return { content: [{ type: "text", text: JSON.stringify({ deleted: id }) }] };
@@ -1724,7 +1956,8 @@ export class McpGateway {
     if (session.closed) throw Err.browserUnavailable("This MCP session has closed; reconnect and pass browserId.");
     let binding = session.bindings.get(row.id);
     if (!binding) {
-      binding = { browserId: row.id, access, attached: false, closed: false };
+      binding = { browserId: row.id, access, seat: this.tabs.join(row.id, session), pageTabs: new Map(), attached: false, closed: false };
+      binding.seat.acts = access === "control";
       session.bindings.set(row.id, binding);
       const created = binding;
       created.ready = this.startBinding(session, created, row).catch(async (error) => {
@@ -1739,6 +1972,7 @@ export class McpGateway {
       this.browsers.acquireControl(row.id, "agent", session.principal.id);
     }
     binding.access = access;
+    binding.seat.acts = access === "control";
     this.rememberBrowser(session.principal, row.id);
     return binding;
   }
@@ -1804,6 +2038,41 @@ export class McpGateway {
     log.info("mcp bound browser", { session: session.id, browser: row.id, bridgeWorker: binding.child?.workerId ?? null });
   }
 
+  /** How long a call waits for a browser to answer a new connection, and how long the next ones do. */
+  private static readonly PATIENCE_MS = { first: 30_000, again: 5_000 };
+
+  /**
+   * Whether the browser has answered this bridge yet.
+   *
+   * Connecting waits for every page there is. One that is still waiting for its site, or has a
+   * dialog open, answers nothing until that is over, so one agent's stuck page holds up the next
+   * agent to connect. The bridge carries on by itself afterwards, and runs whatever it was sent
+   * meanwhile, though the agent was told long before that it had failed. So it is asked something
+   * harmless first and sent nothing else until it has answered.
+   */
+  private async answers(binding: BrowserBinding): Promise<boolean> {
+    if (!binding.child) return true;
+    // No limit of its own: the wait below is per call, and this has to outlast it. Closing the
+    // bridge ends it, and an error is an answer, which the call itself will meet and report.
+    binding.firstAnswer ??= binding.child.client.callTool({ name: "list_pages", arguments: {} }, undefined, { timeout: 2 ** 31 - 1 }).catch(() => undefined);
+    let timer: NodeJS.Timeout | undefined;
+    const waited = new Promise<boolean>((resolve) => {
+      timer = setTimeout(resolve, McpGateway.PATIENCE_MS[binding.late ? "again" : "first"], false);
+    });
+    const answered = await Promise.race([binding.firstAnswer.then(() => true), waited]);
+    clearTimeout(timer);
+    binding.late = !answered;
+    return answered;
+  }
+
+  private noAnswer(row: BrowserRow, name: string): AppError {
+    return Err.browserUnavailable(
+      `This browser has not answered this connection yet, so ${name} was not run. A page that is still waiting for its site, or has an alert, confirm or prompt open, holds up an agent that connects after it. ` +
+        `Retry in a moment: this carries on by itself once that page is done. If it does not, ask the user to close that page or its dialog, ` +
+        (row.kind === "linked" ? "in their own Chrome." : "which they can do in the dashboard."),
+    );
+  }
+
   /**
    * Put a freshly bound bridge on the page the agent was working on.
    *
@@ -1832,9 +2101,12 @@ export class McpGateway {
   private async selectWorkingPage(session: BrowserBinding, browserId: string, access: GrantAccess = "control"): Promise<void> {
     if (!session.child) return;
     if (access === "control" && this.browsers.isHumanControlled(browserId)) return;
+    // The newest page may be the one another agent has just opened. This one opens its own.
+    if (access === "control" && this.tabs.others(browserId, session.seat.session).length) return;
     try {
-      const listed = await session.child.client.callTool({ name: "list_pages", arguments: {} });
-      const text = (listed.content as Array<{ type: string; text?: string }> | undefined)
+      if (!(await this.answers(session))) return; // the next call says what is wrong
+      const listed = (await session.firstAnswer) as { content?: Array<{ type: string; text?: string }> } | undefined;
+      const text = listed?.content
         ?.filter((c) => c.type === "text")
         .map((c) => c.text ?? "")
         .join("\n");
@@ -1871,11 +2143,12 @@ export class McpGateway {
       // Preserve this session's default ID for recovery after a stop or move.
     }
     // Invalidate all bindings before yielding, including any still starting up.
-    await Promise.all([abandonCapture(browserId), ...closing]);
+    await Promise.all([abandonCapture({ browserId }), ...closing]);
   }
 
   private async disposeBinding(session: Session, binding: BrowserBinding): Promise<void> {
     binding.closed = true;
+    this.tabs.leave(binding.browserId, binding.seat);
     if (session.bindings.get(binding.browserId) === binding) session.bindings.delete(binding.browserId);
     if (binding.attached) {
       binding.attached = false;
@@ -1911,6 +2184,7 @@ export class McpGateway {
     if (!s) return;
     this.sessions.delete(id);
     s.closed = true;
+    await abandonCapture({ who: id });
     for (const binding of [...s.bindings.values()]) await this.disposeBinding(s, binding);
     try {
       await s.transport.close();

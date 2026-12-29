@@ -5,7 +5,7 @@ import { Err } from "./errors.js";
 import { log } from "./log.js";
 import { hub } from "./events.js";
 import { audit } from "./audit.js";
-import { hasScope, type Principal } from "./auth.js";
+import { getAgent, hasScope, type Principal } from "./auth.js";
 import { rateLimit } from "./rate-limit.js";
 import { dropTunnelsFor } from "./tunnels.js";
 import type { BrowserManager, BrowserRow } from "./browsers.js";
@@ -217,6 +217,32 @@ function issueGrant(
   return activeGrant(row.id, granteeId)!;
 }
 
+/**
+ * Let an agent into a managed browser without it having to ask.
+ *
+ * The administrator's alone, and a request the other way round: not an agent wanting in, but a
+ * person deciding that two agents should work in one browser. It has no end date, because no
+ * agent is waiting on it that could ask again once it had lapsed.
+ */
+export function letIn(browsers: BrowserManager, actor: Principal, browserId: string, agentId: string, access: GrantAccess): GrantRow {
+  if (actor.type !== "admin") throw Err.unauthorized("only the administrator can let an agent into a browser");
+  const row = browsers.row(browserId);
+  if (row.kind === "linked") throw Err.invalid("a linked browser has its own list of agents; change that instead");
+  const agent = getAgent(agentId);
+  if (!agent) throw Err.notFound("agent not found");
+  if (agent.type === "agent" && !agent.enabled) throw Err.invalid(`${agent.name} is disabled; enable it on the Agents page first`);
+  if (row.owner_id === agentId) throw Err.conflict(`${agent.name} already owns this browser`);
+  const grant = issueGrant(browsers, row, agentId, actor.id, null, access, NEVER_EXPIRES);
+  // Whatever it was still waiting to hear about this browser has been answered.
+  getDb()
+    .prepare(
+      `UPDATE browser_requests SET state = 'granted', granted_access = ?, decided_at = ?, decided_by = ?
+       WHERE browser_id = ? AND requester_id = ? AND state = 'pending'`,
+    )
+    .run(access, nowIso(), actor.id, row.id, agentId);
+  return grant;
+}
+
 export function revokeGrant(browsers: BrowserManager, browserId: string, granteeId: string, actor: Principal): void {
   const row = browsers.row(browserId);
   if (actor.type !== "admin" && row.owner_id !== actor.id) {
@@ -308,20 +334,10 @@ export function requestBrowser(
   const row = picked;
   const want: GrantAccess = input.access ?? defaultAccessFor(row);
 
-  // The scope gate stays exactly where it was for agent-to-agent lending: borrowing a peer's
-  // profile is a live credential transfer and `browser:borrow` is the opt-in for it.
-  //
-  // It does NOT gate asking the operator. A scope the operator has to add before an agent can
-  // even ask makes the request flow unreachable by precisely the agent that needs it -- the
-  // operator would have to be asked, out of band, for permission to ask. Asking grants nothing,
-  // so what bounds it below is a rate and a cap, not a privilege.
-  if (principal.type === "agent" && !answeredByAdmin(row) && !hasScope(principal, "browser:borrow")) {
-    throw Err.unauthorized("missing scope browser:borrow");
-  }
-
   // A grant already in hand short-circuits -- but only if it is at least the level being asked
   // for. A reader asking for control is making a genuinely new request, and returning its
-  // existing read grant instead would leave it looping on an answer it can never get.
+  // existing read grant instead would leave it looping on an answer it can never get. Before the
+  // scope gate, because an agent the administrator let in may not have the scope.
   const existing = activeGrant(row.id, principal.id);
   if (existing && accessAllows(grantAccess(existing), want)) {
     return {
@@ -331,6 +347,17 @@ export function requestBrowser(
       expiresAt: isPermanent(existing.expires_at) ? null : existing.expires_at,
       via: "existing",
     };
+  }
+
+  // The scope gate stays exactly where it was for agent-to-agent lending: borrowing a peer's
+  // profile is a live credential transfer and `browser:borrow` is the opt-in for it.
+  //
+  // It does NOT gate asking the operator. A scope the operator has to add before an agent can
+  // even ask makes the request flow unreachable by precisely the agent that needs it -- the
+  // operator would have to be asked, out of band, for permission to ask. Asking grants nothing,
+  // so what bounds it below is a rate and a cap, not a privilege.
+  if (principal.type === "agent" && !answeredByAdmin(row) && !hasScope(principal, "browser:borrow")) {
+    throw Err.unauthorized("missing scope browser:borrow");
   }
 
   const blocker = lendingBlocker(browsers, row, principal.id);

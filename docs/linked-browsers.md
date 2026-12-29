@@ -65,7 +65,7 @@ Tallylamp did not launch a linked browser and does not hold its profile, so anyt
 
 ## Change who can use it
 
-The administrator owns every linked browser. The agents you ticked are on a list beside it, so they can use its shared tabs but cannot delete it, lend it or change who else gets in. To change the list, open the browser in the dashboard and, on its **Settings** tab, edit **Who can use it**. An agent you untick loses the browser at its next tool call, even mid-task.
+The administrator owns every linked browser. The agents you ticked are on a list beside it, so they can use its shared tabs but cannot delete it, lend it or change who else gets in. They can work in it at the same time, each in a tab of its own: [one agent cannot act in a tab another is using](mcp-compatibility.md#several-agents-in-one-browser), but both can read it. To change the list, open the browser in the dashboard and, on its **Settings** tab, edit **Who can use it**. An agent you untick loses the browser at its next tool call, even mid-task.
 
 Each client that connects over OAuth gets its own agent, so one app can appear several times, such as three **OpenCode (connector)** entries. The list shows when each was last used, most recent first.
 
@@ -81,7 +81,9 @@ The extension dials out to `wss://<server>/api/v1/links/connect` and sends its t
 
 On the server, `src/linked-cdp.ts` opens a loopback CDP endpoint for each linked browser that is online. The chrome-devtools-mcp bridge, the viewer and the thumbnailer all connect to it the way they connect to a container's Chrome. It invents the browser-level half of the protocol that `chrome.debugger` does not have. Puppeteer attaches to `tab` targets and then to the page beneath each one, so every shared tab gets a synthetic tab target wrapped round its real page target. Each client gets its own session id on top of one shared debugger attachment. A tab is announced only after the extension has attached to it, because Puppeteer's `connect()` waits on every target it is told about.
 
-When the last client disconnects, the shim turns off every CDP domain that a client had turned on, and stops auto-attaching to new children. Chrome cannot do this itself: the extension holds one debugger attachment per tab for however many clients are looking, so a client's socket dying detaches nothing. Without it a tab whose agent finished an hour ago keeps pushing `Network` and `Page` events up the link for nobody, and a left-behind `Fetch.enable` holds every request in that tab waiting on a handler that has gone. Stopping the browser does not come through here, because that hands every tab back and the domains go with the attachment.
+The extension holds one debugger attachment per tab for however many clients are looking, so what Chrome would keep for each client is kept by the shim. It remembers which CDP domains each session turned on, and sends a session only the events it asked for. Chrome lists a page's scripting contexts and scripts once per attachment, so the shim repeats them to a client that joins later. Without the contexts, a second agent on a tab could read the page but its clicks and scripts timed out.
+
+A domain is turned off when the last client using it disconnects, and so is auto-attaching to new children. Chrome cannot do this itself, because a client's socket dying detaches nothing. Without it a tab whose agent finished an hour ago keeps pushing `Network` and `Page` events up the link for nobody, and a left-behind `Fetch.enable` holds every request in that tab waiting on a handler that has gone. Stopping the browser does not come through here, because that hands every tab back and the domains go with the attachment.
 
 Pairing, the link token and the socket are in `src/linked.ts`. The token (`tl_ln_…`) is minted when the extension collects an approved pairing, so it exists in plaintext only in that one response and in the extension's storage. It is refused everywhere except the link socket. Rotating `ADMIN_SECRET` revokes every link.
 
@@ -95,6 +97,8 @@ on your machine, and the extension connection stays on the main instance.
 The linked browser is never moved to a worker. Existing bridges are placed
 again when their connections are recreated. With no worker available, the main instance
 runs the bridge if it has room. `TALLYLAMP_PLACEMENT=local` disables offloading.
+Update workers together with the main instance: a bridge on an older worker cannot say
+which tab is which, so agents are not kept out of each other's tabs there.
 See [workers](workers.md#what-works-on-a-worker) for placement and recovery.
 
 ## Working on the extension

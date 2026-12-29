@@ -27,6 +27,10 @@ export const Err = {
   deviceRpcTimeout: (m = "android device timed out") =>
     new AppError("device_rpc_timeout", m, 504, true),
   alreadyControlled: (m = "browser already has a controller") => new AppError("already_controlled", m, 409),
+  /** Another agent has that tab. Not retryable: waiting is the slow answer, and its own tab is the right one. */
+  tabInUse: (m: string) => new AppError("tab_in_use", m, 409),
+  /** The call would reach past this agent's own tab while another agent is working in the browser. */
+  othersAtWork: (m: string) => new AppError("others_at_work", m, 409, true),
   credentialRevoked: (m = "credential revoked") => new AppError("credential_revoked", m, 401),
   rateLimited: (m = "rate limited") => new AppError("rate_limited", m, 429, true),
   /**

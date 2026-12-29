@@ -23,6 +23,8 @@ export type CaptureFrame = { tMs: number; data: string };
 
 export type CaptureOptions = {
   targetId?: string;
+  /** The tab to record, by the id chrome-devtools-mcp gives it. Wins over targetId. */
+  tabId?: string;
   maxFrames?: number;
   maxSeconds?: number;
   armSeconds?: number;
@@ -80,6 +82,8 @@ const LIMITS = {
   width: { def: 800, min: 200, max: 1280 },
   /** Total base64 across the capture. Reached before the frame cap on a busy full-width page. */
   bytes: 3 * 1024 * 1024,
+  /** Running in one browser at a time, and kept for one session: Chrome encodes each, and its frames sit here. */
+  recordings: 4,
 };
 
 const clamp = (v: unknown, def: number, min: number, max: number): number => {
@@ -90,6 +94,9 @@ const clamp = (v: unknown, def: number, min: number, max: number): number => {
 
 type Running = {
   browserId: string;
+  /** The MCP session recording. Two agents in one browser each have their own. */
+  who: string;
+  tabId?: string;
   cdp: CdpClient;
   session: string;
   targetId: string;
@@ -114,11 +121,32 @@ type Running = {
   finish: (why: CaptureResult["stoppedBy"]) => void;
 };
 
-const running = new Map<string, Running>();
+const running = new Set<Running>();
 
-/** Is a capture already in flight for this browser? */
-export function isCapturing(browserId: string): boolean {
-  return running.has(browserId);
+/**
+ * The page inside a tab. A tab keeps its id for life while the page in it can be replaced, so
+ * the bridge names tabs, but only a page can be recorded.
+ */
+async function pageOf(cdp: CdpClient, tabId: string): Promise<string> {
+  const { targetInfo } = (await cdp.send("Target.getTargetInfo", { targetId: tabId }).catch(() => {
+    throw new Error("that page has closed; call list_pages for the pages there are");
+  })) as { targetInfo: { targetId: string; type: string } };
+  if (targetInfo.type === "page") return targetInfo.targetId;
+  const { sessionId } = (await cdp.send("Target.attachToTarget", { targetId: tabId, flatten: true })) as { sessionId: string };
+  try {
+    let page: string | undefined;
+    cdp.onEvent = (method, params, session) => {
+      const info = params.targetInfo as { targetId: string; type: string; subtype?: string } | undefined;
+      if (method === "Target.attachedToTarget" && session === sessionId && info?.type === "page" && !info.subtype) page = info.targetId;
+    };
+    // Chrome announces what is already in the tab before it answers.
+    await cdp.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId);
+    if (!page) throw new Error("that tab has no page to record");
+    return page;
+  } finally {
+    cdp.onEvent = null;
+    await cdp.send("Target.detachFromTarget", { sessionId }).catch(() => undefined);
+  }
 }
 
 function pickTarget(
@@ -143,6 +171,7 @@ export async function startCapture(
   browserId: string,
   cdpUrl: string,
   opts: CaptureOptions,
+  who = "",
 ): Promise<{
   targetId: string;
   url: string;
@@ -152,9 +181,11 @@ export async function startCapture(
   armSeconds: number;
   settleMs: number;
 }> {
-  if (running.has(browserId)) {
-    throw new Error("a recording is already running for this browser; stop it before starting another");
-  }
+  const here = [...running].filter((r) => r.browserId === browserId);
+  // One that ended by itself waits here to be collected. Its owner may never come back for it,
+  // so it counts against that session and not against the other agents in the browser.
+  if (here.filter((r) => !r.stoppedBy).length >= LIMITS.recordings) throw new Error(`${LIMITS.recordings} recordings are already running in this browser; wait for one to finish`);
+  if (here.filter((r) => r.who === who).length >= LIMITS.recordings) throw new Error(`you have ${LIMITS.recordings} recordings in this browser; collect one with tallylamp_screencast_stop first`);
   const maxFrames = clamp(opts.maxFrames, LIMITS.frames.def, 1, LIMITS.frames.max);
   const maxSeconds = clamp(opts.maxSeconds, LIMITS.seconds.def, 1, LIMITS.seconds.max);
   const armSeconds = clamp(opts.armSeconds, LIMITS.arm.def, 1, LIMITS.arm.max);
@@ -169,7 +200,10 @@ export async function startCapture(
     const { targetInfos } = (await cdp.send("Target.getTargets")) as {
       targetInfos: Array<{ targetId: string; type: string; url?: string; title?: string; subtype?: string }>;
     };
-    const target = pickTarget(targetInfos, opts.targetId);
+    const target = pickTarget(targetInfos, opts.tabId ? await pageOf(cdp, opts.tabId) : opts.targetId);
+    if ([...running].some((r) => r.browserId === browserId && r.who === who && r.targetId === target.targetId)) {
+      throw new Error("a recording of this page is already running; stop it before starting another");
+    }
     const { sessionId } = (await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: true })) as {
       sessionId: string;
     };
@@ -177,6 +211,8 @@ export async function startCapture(
 
     const rec: Running = {
       browserId,
+      who,
+      tabId: opts.tabId,
       cdp,
       session: sessionId,
       targetId: target.targetId,
@@ -306,7 +342,7 @@ export async function startCapture(
       { format: "jpeg", quality, maxWidth: width, maxHeight: Math.round(width * 2), everyNthFrame: 1 },
       sessionId,
     );
-    running.set(browserId, rec);
+    running.add(rec);
     return { targetId: target.targetId, url: target.url, title: target.title, maxFrames, maxSeconds, armSeconds, settleMs };
   } catch (e) {
     await cdp.close();
@@ -314,10 +350,15 @@ export async function startCapture(
   }
 }
 
-export async function stopCapture(browserId: string): Promise<CaptureResult> {
-  const rec = running.get(browserId);
-  if (!rec) throw new Error("no recording is running for this browser; call tallylamp_screencast_start first");
-  running.delete(browserId);
+export async function stopCapture(browserId: string, who = "", tabId?: string): Promise<CaptureResult> {
+  const here = [...running].filter((r) => r.browserId === browserId);
+  const mine = here.filter((r) => r.who === who && (!tabId || r.tabId === tabId));
+  const rec = mine[0];
+  if (!rec) {
+    throw new Error(`no recording is running ${tabId ? "on that page" : "in this browser"}${here.length ? " that you started" : ""}; call tallylamp_screencast_start first`);
+  }
+  if (mine.length > 1) throw new Error(`${mine.length} recordings of yours are running in this browser; pass the pageId of the one to stop`);
+  running.delete(rec);
   rec.finish("stopped");
   const result: CaptureResult = {
     targetId: rec.targetId,
@@ -337,15 +378,17 @@ export async function stopCapture(browserId: string): Promise<CaptureResult> {
   return result;
 }
 
-/** Drop a capture without returning it. For a browser that is stopping or being torn down. */
-export async function abandonCapture(browserId: string): Promise<void> {
-  const rec = running.get(browserId);
-  if (!rec) return;
-  running.delete(browserId);
-  rec.finish("gone");
-  try {
-    await rec.cdp.close();
-  } catch (e) {
-    log.debug("screencast abandon failed", { browserId, error: (e as Error).message });
+/** Drop captures without returning them: a browser is stopping, or the session recording has gone. */
+export async function abandonCapture(of: { browserId?: string; who?: string }): Promise<void> {
+  for (const rec of [...running]) {
+    if (of.browserId !== undefined && rec.browserId !== of.browserId) continue;
+    if (of.who !== undefined && rec.who !== of.who) continue;
+    running.delete(rec);
+    rec.finish("gone");
+    try {
+      await rec.cdp.close();
+    } catch (e) {
+      log.debug("screencast abandon failed", { browserId: rec.browserId, error: (e as Error).message });
+    }
   }
 }

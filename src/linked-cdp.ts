@@ -25,6 +25,10 @@ import { log } from "./log.js";
  *  - Top-level session ids are synthetic and per client. The extension holds one debugger
  *    attachment per tab however many clients are looking at it, so two clients cannot both
  *    own "the" session. Child sessions (OOPIFs, workers) keep their real ids and are shared.
+ *  - What Chrome keeps per session is therefore kept here: which domains each session turned
+ *    on, and the scripting contexts and scripts a page already had when a later session asks
+ *    for them. Without the contexts the second agent on a tab could read the page but every
+ *    click and script timed out; without the scripts its errors came without a stack trace.
  *  - A target is only ever announced once the extension has already attached to it.
  *    Puppeteer's connect() blocks until every announced target is attached or filtered, so
  *    announcing a tab that then refuses the debugger (chrome://, the Web Store) would hang
@@ -61,6 +65,20 @@ type CdpRequest = { id: number; method: string; params?: Record<string, unknown>
 /** `children`: this session asked for auto-attach, so the tab's child frames are announced to it. */
 type Session = { tabId: number; level: "tab" | "page"; parent?: string; children?: boolean };
 type ChildAttach = { envelope?: string; params: Record<string, unknown> };
+/** The domains one session turned on. `child` is set when that was inside a frame or worker. */
+type Switches = { tabId: number; child?: string; on: Set<string> };
+/** What a page has, as Chrome announced it: it says each of these once per attachment. */
+type Announced = { contexts: Map<unknown, Record<string, unknown>>; scripts: Map<unknown, Record<string, unknown>> };
+
+/**
+ * Domains whose events go only to the sessions that turned them on, as in Chrome. The rest are
+ * passed to every session on the tab: Page and Target say things nobody has to ask for.
+ */
+const ASKED_FOR = new Set(["Runtime", "Log", "Audits", "Network", "Debugger"]);
+/** Per attachment. More scripts than nearly any page has, for one that keeps adding them. */
+const SCRIPTS_MAX = 2000;
+/** An inline source map is the map itself, up to megabytes. Without it a trace names the served file. */
+const SOURCE_MAP_URL_MAX = 4096;
 
 const tabTargetId = (tabId: number) => `tab-${tabId}`;
 
@@ -82,6 +100,8 @@ class Front {
   wantsTabs = false;
   autoAttach: "off" | "tabs" | "pages" = "off";
   readonly sessions = new Map<string, Session>();
+  /** By session: a page session of this client's, a child session of the tab's, or `root-<tabId>`. */
+  readonly switches = new Map<string, Switches>();
 
   constructor(private readonly ws: WebSocket) {}
 
@@ -110,6 +130,20 @@ class Front {
     for (const [id, s] of this.sessions) if (s.tabId === tabId && s.level === "page" && s.children) return id;
     return undefined;
   }
+
+  switchesOf(session: string, tabId: number, child?: string): Set<string> {
+    let s = this.switches.get(session);
+    if (!s) this.switches.set(session, (s = { tabId, child, on: new Set() }));
+    return s.on;
+  }
+
+  /** Whether Chrome would send this event to this session. */
+  hears(session: string, method: string): boolean {
+    const domain = method.slice(0, method.indexOf("."));
+    // A binding answers whoever added it, and adding one does not need Runtime turned on.
+    if (!ASKED_FOR.has(domain) || method === "Runtime.bindingCalled") return true;
+    return this.switches.get(session)?.on.has(domain) ?? false;
+  }
 }
 
 export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRuntime; close: () => Promise<void> }> {
@@ -120,14 +154,8 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
   // each session that asks; one shared attachment cannot, so the replay is done from here.
   const children = new Map<number, Map<string, ChildAttach>>();
   const autoAttached = new Set<number>();
-  // Domains a client switched on, per tab. The extension holds ONE debugger attachment per tab
-  // however many clients are looking at it, so nothing Chrome does when a client's socket dies
-  // turns these off again: the attachment is still there and the domain is still enabled. Left
-  // alone, a tab whose agent finished an hour ago keeps pushing Network and Page events up the
-  // link for nobody, and a left-behind Fetch.enable holds every request in that tab waiting on
-  // a handler that has gone. Undone when the LAST client leaves, never before -- while one is
-  // still attached the events are its events.
-  const enabled = new Map<number, Set<string>>();
+  // By attachment: a tab, or one child session in it. See `remember`.
+  const announced = new Map<string, Announced>();
   let closed = false;
   let wsUrl = "";
 
@@ -142,15 +170,115 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
     browserContextId: tab.info.browserContextId,
   });
 
-  /** Remember what a client turns on, so the last one out can turn it off again. */
-  const note = (tabId: number, method: string): void => {
-    const [domain, verb] = method.split(".");
+  const lineOf = (tabId: number, child?: string): string => child ?? tabTargetId(tabId);
+
+  /** Whether any session of any client has this domain on, on this attachment. */
+  const inUse = (tabId: number, child: string | undefined, domain: string): boolean => {
+    for (const f of fronts) {
+      for (const s of f.switches.values()) if (s.tabId === tabId && s.child === child && s.on.has(domain)) return true;
+    }
+    return false;
+  };
+
+  /** Keep what Chrome would tell a session of its own that turned Runtime or Debugger on later. */
+  const remember = (tabId: number, child: string | undefined, method: string, params: Record<string, unknown>): void => {
+    const line = lineOf(tabId, child);
+    // A new document: the last one's contexts and scripts went with it.
+    if (method === "Runtime.executionContextsCleared") return void announced.delete(line);
+    if (method === "Runtime.executionContextDestroyed") return void announced.get(line)?.contexts.delete(params.executionContextId);
+    if (method !== "Runtime.executionContextCreated" && method !== "Debugger.scriptParsed") return;
+    let known = announced.get(line);
+    if (!known) announced.set(line, (known = { contexts: new Map(), scripts: new Map() }));
+    if (method === "Runtime.executionContextCreated") {
+      known.contexts.set((params.context as { id?: unknown } | undefined)?.id, params);
+      return;
+    }
+    // The page's own. Every call an agent makes adds a few more, unnamed or named by Puppeteer.
+    if (!params.url || String(params.url).startsWith("pptr:")) return;
+    const { stackTrace: _addedBy, ...script } = params;
+    if (String(script.sourceMapURL ?? "").length > SOURCE_MAP_URL_MAX) script.sourceMapURL = "";
+    known.scripts.set(params.scriptId, script);
+    if (known.scripts.size > SCRIPTS_MAX) known.scripts.delete(known.scripts.keys().next().value);
+  };
+
+  const forget = (tabId: number, child: string | undefined, domain: string): void => {
+    const known = announced.get(lineOf(tabId, child));
+    if (domain === "Runtime") known?.contexts.clear();
+    if (domain === "Debugger") known?.scripts.clear();
+  };
+
+  const repeat = (front: Front, session: string, tabId: number, child: string | undefined, domain: string): void => {
+    const known = announced.get(lineOf(tabId, child));
+    const say = (method: string, all?: Map<unknown, Record<string, unknown>>) => {
+      for (const params of all?.values() ?? []) front.send({ method, params, sessionId: session });
+    };
+    if (domain === "Runtime") say("Runtime.executionContextCreated", known?.contexts);
+    if (domain === "Debugger") say("Debugger.scriptParsed", known?.scripts);
+  };
+
+  /**
+   * Send a command down a tab's one attachment, keeping the domain switches per session.
+   *
+   * `X.enable` always goes through, since its parameters may differ, but Chrome only reports
+   * what already exists the first time. A later session gets that from here. `X.disable` goes
+   * through only when no other session still has the domain on.
+   */
+  async function command(front: Front, session: string, tabId: number, child: string | undefined, msg: CdpRequest): Promise<unknown> {
+    const send = () => peer.call("cdp", { tabId, ...(child ? { sessionId: child } : {}), method: msg.method, params: msg.params ?? {} });
+    const [domain, verb] = msg.method.split(".") as [string, string];
     if (verb === "enable") {
-      let on = enabled.get(tabId);
-      if (!on) enabled.set(tabId, (on = new Set()));
+      const on = front.switchesOf(session, tabId, child);
+      if (on.has(domain)) return send();
+      // Repeated in the same turn as the switch goes on, so nothing falls between the two and
+      // nothing is said twice: from here on this session hears events as they arrive.
+      if (inUse(tabId, child, domain)) repeat(front, session, tabId, child, domain);
+      else forget(tabId, child, domain);
       on.add(domain);
-    } else if (verb === "disable") {
-      enabled.get(tabId)?.delete(domain);
+      try {
+        return await send();
+      } catch (e) {
+        on.delete(domain);
+        throw e;
+      }
+    }
+    if (verb === "disable") {
+      front.switches.get(session)?.on.delete(domain);
+      if (inUse(tabId, child, domain)) return {};
+      forget(tabId, child, domain);
+    }
+    return send();
+  }
+
+  /** Nobody waits for these: the usual reason to send one is that the far end is already going. */
+  const tidy = (tabId: number, child: string | undefined, method: string, params: Record<string, unknown> = {}): void => {
+    if (!closed) void peer.call("cdp", { tabId, ...(child ? { sessionId: child } : {}), method, params }).catch(() => undefined);
+  };
+
+  /**
+   * Sessions of a client have ended. Turn off what only they were using.
+   *
+   * Nothing Chrome does when a client's socket dies turns these off: the attachment is still
+   * there and so is the domain. Left alone, a tab whose agent finished an hour ago keeps
+   * pushing Network and Page events up the link for nobody, and a left-behind Fetch.enable
+   * holds every request in that tab waiting on a handler that has gone. Stopping the browser
+   * does not come through here: that hands every tab back, and the domains go with it.
+   */
+  const release = (front: Front, ended: string[]): void => {
+    const gone = ended.map((id) => front.switches.get(id)).filter((s): s is Switches => Boolean(s));
+    for (const id of ended) front.switches.delete(id);
+    // Before the domains, because a child session's switches go when its parent stops attaching.
+    const wantsChildren = (tabId: number) => [...fronts].some((f) => f.childOwner(tabId));
+    const orphaned = [...autoAttached].filter((tabId) => !wantsChildren(tabId));
+    for (const s of gone) {
+      for (const domain of s.on) {
+        if (inUse(s.tabId, s.child, domain)) continue;
+        forget(s.tabId, s.child, domain);
+        if (!s.child || !orphaned.includes(s.tabId)) tidy(s.tabId, s.child, `${domain}.disable`);
+      }
+    }
+    for (const tabId of orphaned) {
+      autoAttached.delete(tabId);
+      tidy(tabId, undefined, "Target.setAutoAttach", { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
     }
   };
 
@@ -203,11 +331,16 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
   };
 
   const onUnshared = (tabId: number, _reason: string, info?: TargetInfo) => {
-    for (const [sid, t] of childTab) if (t === tabId) childTab.delete(sid);
+    for (const [sid, t] of childTab) {
+      if (t !== tabId) continue;
+      childTab.delete(sid);
+      announced.delete(sid);
+    }
     children.delete(tabId);
     autoAttached.delete(tabId);
-    enabled.delete(tabId);
+    announced.delete(lineOf(tabId));
     for (const f of fronts) {
+      for (const [sid, s] of f.switches) if (s.tabId === tabId) f.switches.delete(sid);
       // Pages before tabs: a page session hangs off its tab session, and Puppeteer walks the
       // same order when it tears a target down.
       for (const level of ["page", "tab"] as const) {
@@ -233,7 +366,10 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
     } else if (method === "Target.detachedFromTarget" && typeof params.sessionId === "string") {
       childTab.delete(params.sessionId);
       children.get(tabId)?.delete(params.sessionId);
+      announced.delete(params.sessionId);
+      for (const f of fronts) f.switches.delete(params.sessionId);
     }
+    remember(tabId, sessionId, method, params);
     // A child comes and goes under one session per client: the one that asked for children.
     // Puppeteer keys a child by its session id alone, so a frame announced under a second
     // parent replaced the session object that frame was bound to, and whatever it waited for
@@ -245,11 +381,12 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
       if (!pages.length) continue;
       // A child session's events belong to the tab, not to any one synthetic session, so a
       // client holding two sessions on the tab still hears them once.
-      if (sessionId) f.send({ method, params, sessionId });
-      else if (lifecycle) {
+      if (sessionId) {
+        if (f.hears(sessionId, method)) f.send({ method, params, sessionId });
+      } else if (lifecycle) {
         const owner = f.childOwner(tabId);
         if (owner) f.send({ method, params, sessionId: owner });
-      } else for (const sid of pages) f.send({ method, params, sessionId: sid });
+      } else for (const sid of pages) if (f.hears(sid, method)) f.send({ method, params, sessionId: sid });
     }
   };
 
@@ -310,7 +447,7 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
         await peer.call("tabs.activate", { tabId: needTab(p.targetId).tabId });
         return {};
       default:
-        return browserLevel(msg, needTab(undefined));
+        return browserLevel(front, msg, needTab(undefined));
     }
   }
 
@@ -319,22 +456,21 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
    * ones a client actually reaches for. Closing, crashing or resizing is refused rather than
    * faked: this is a person's own window, not one launched for the agent.
    */
-  async function browserLevel(msg: CdpRequest, tab: LinkedTab): Promise<unknown> {
+  async function browserLevel(front: Front, msg: CdpRequest, tab: LinkedTab): Promise<unknown> {
     const p = msg.params ?? {};
     if (msg.method === "Browser.getWindowForTarget") return peer.call("window.get", { tabId: byTarget(p.targetId)?.tabId ?? tab.tabId });
     if (msg.method === "Browser.getWindowBounds") return peer.call("window.get", { windowId: p.windowId });
     if (msg.method.startsWith("Browser.") || msg.method === "Target.createBrowserContext" || msg.method === "Target.disposeBrowserContext") {
       throw new Refused(`${msg.method} is not available on a linked browser; it is a person's own window. Use emulate to change the viewport.`);
     }
-    const result = await peer.call("cdp", { tabId: tab.tabId, method: msg.method, params: p });
-    note(tab.tabId, msg.method);
-    return result;
+    return command(front, `root-${tab.tabId}`, tab.tabId, undefined, msg);
   }
 
   function detach(front: Front, sessionId: string): Record<string, never> {
     const s = front.sessions.get(sessionId);
     if (!s) throw new Refused("no session with that id");
     front.sessions.delete(sessionId);
+    release(front, [sessionId]);
     const tab = peer.tabs().get(s.tabId);
     const targetId = s.level === "tab" ? tabTargetId(s.tabId) : tab?.info.targetId;
     front.send({ method: "Target.detachedFromTarget", params: { sessionId, targetId }, ...(s.parent ? { sessionId: s.parent } : {}) });
@@ -347,7 +483,7 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
     if (!s) {
       const tabId = childTab.get(sessionId);
       if (tabId === undefined || !front.pageSessions(tabId).length) throw new Refused("no session with that id");
-      return peer.call("cdp", { tabId, sessionId, method: msg.method, params: p });
+      return command(front, sessionId, tabId, sessionId, msg);
     }
     const tab = peer.tabs().get(s.tabId);
     if (!tab) throw new Refused("that tab is no longer shared");
@@ -363,49 +499,44 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
       }
       return {};
     }
-    if (msg.method.startsWith("Browser.")) return browserLevel(msg, tab);
+    if (msg.method.startsWith("Browser.")) return browserLevel(front, msg, tab);
     if (msg.method === "Target.detachFromTarget" && typeof p.sessionId === "string" && front.sessions.has(p.sessionId)) {
       return detach(front, p.sessionId);
     }
-    if (msg.method === "Target.setAutoAttach" && p.autoAttach !== false && autoAttached.has(s.tabId)) {
+    if (msg.method === "Target.setAutoAttach") return setAutoAttach(front, s, sessionId, msg);
+    return command(front, sessionId, s.tabId, undefined, msg);
+  }
+
+  async function setAutoAttach(front: Front, s: Session, sessionId: string, msg: CdpRequest): Promise<unknown> {
+    const { tabId } = s;
+    if (msg.params?.autoAttach === false) {
+      s.children = false;
+      if ([...fronts].some((f) => f.childOwner(tabId))) return {};
+      autoAttached.delete(tabId);
+      return command(front, sessionId, tabId, undefined, msg);
+    }
+    if (autoAttached.has(tabId)) {
       // Another session on this client already has the children; a second copy of each is
       // exactly what the announcement above avoids.
-      if (front.childOwner(s.tabId)) return {};
+      if (front.childOwner(tabId)) return {};
       s.children = true;
-      for (const c of children.get(s.tabId)?.values() ?? []) {
+      for (const c of children.get(tabId)?.values() ?? []) {
         front.send({ method: "Target.attachedToTarget", params: { ...c.params, waitingForDebugger: false }, sessionId: c.envelope ?? sessionId });
       }
       return {};
     }
-    const result = await peer.call("cdp", { tabId: s.tabId, method: msg.method, params: p });
-    note(s.tabId, msg.method);
-    if (msg.method === "Target.setAutoAttach") {
-      s.children = p.autoAttach !== false;
-      if (p.autoAttach === false) autoAttached.delete(s.tabId);
-      else autoAttached.add(s.tabId);
+    // Marked before it is sent. Chrome announces the frames a page already has ahead of the
+    // reply, and an announcement with nobody marked to hear it is lost.
+    s.children = true;
+    autoAttached.add(tabId);
+    try {
+      return await command(front, sessionId, tabId, undefined, msg);
+    } catch (e) {
+      s.children = false;
+      autoAttached.delete(tabId);
+      throw e;
     }
-    return result;
   }
-
-  /**
-   * The last client has gone. Put the tabs back the way they were found: turn off every domain
-   * a client turned on, and stop auto-attaching to new children. Best effort and unawaited --
-   * the usual reason a socket closed is that the far end is already gone, and anything that
-   * fails here is something the next client switches on again for itself. Stopping the browser
-   * does not come through here: that hands every tab back, and the domains go with the
-   * debugger attachment.
-   */
-  const quiesce = (): void => {
-    if (closed || fronts.size) return;
-    const send = (tabId: number, method: string, params: Record<string, unknown> = {}) =>
-      void peer.call("cdp", { tabId, method, params }).catch(() => undefined);
-    for (const [tabId, domains] of enabled) for (const domain of domains) send(tabId, `${domain}.disable`);
-    enabled.clear();
-    for (const tabId of autoAttached) {
-      send(tabId, "Target.setAutoAttach", { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
-    }
-    autoAttached.clear();
-  };
 
   const server = http.createServer((req, res) => {
     const json = (body: unknown) => {
@@ -431,8 +562,7 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
       const front = new Front(ws);
       fronts.add(front);
       const gone = () => {
-        fronts.delete(front);
-        quiesce();
+        if (fronts.delete(front)) release(front, [...front.switches.keys()]);
       };
       ws.on("close", gone);
       ws.on("error", gone);

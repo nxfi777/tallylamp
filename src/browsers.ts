@@ -656,11 +656,11 @@ export class BrowserManager {
         // `browser:borrow` gates agent-to-agent lending and keeps doing so: borrowing a peer's
         // profile hands over its live logins and the scope is the opt-in for that.
         //
-        // A grant the ADMINISTRATOR issued on their own browser stands on its own. Requiring a
-        // scope there would mean an approval that does not actually grant anything -- the
-        // operator would click approve and the agent would still be refused until they went and
+        // A grant the ADMINISTRATOR issued stands on its own, whoever owns the browser. Requiring
+        // a scope there would mean an approval that does not actually grant anything -- the
+        // operator would add the agent and it would still be refused until they went and
         // edited its scopes, which is a second, invisible approval step and a support ticket.
-        if (browser.owner_type === "agent") requireScope(p, "browser:borrow");
+        if (browser.owner_type === "agent" && grant.granted_by !== "admin") requireScope(p, "browser:borrow");
         return;
       }
       throw Err.unauthorized("browser is owned by another principal");
@@ -1468,6 +1468,10 @@ export class BrowserManager {
    * `force` displaces anyone and is the administrator's alone. `preemptAgent` is the ordinary
    * human-takeover rule -- a person may take the browser off an agent, never off another
    * person -- and is what a guest gets. `actor` is who the audit log names.
+   *
+   * Agents do not shut each other out: they share a browser and keep to their own tabs
+   * (tab-sharing.ts). The lease then stays with whoever took it first, because a new token
+   * means a person took over to everything that holds one.
    */
   acquireControl(
     id: string,
@@ -1478,6 +1482,7 @@ export class BrowserManager {
     const cur = this.controlState(id);
     const actor: AuditActor = opts?.actor ?? { type: controllerType === "human" ? "admin" : controllerType, id: controllerId };
     const same = cur.controllerType === controllerType && cur.controllerId === controllerId;
+    if (controllerType === "agent" && cur.controllerType === "agent" && !same) return cur;
     if (cur.controllerType !== "none" && !same) {
       const preempts = Boolean(opts?.preemptAgent) && controllerType === "human" && cur.controllerType === "agent";
       if (!opts?.force && !preempts) throw Err.alreadyControlled(`${cur.controllerType} ${cur.controllerId} holds control`);
@@ -2062,6 +2067,7 @@ export class BrowserManager {
 // How often a busy browser tells the dashboard that an agent is still at work in it. The dashboard
 // counts it busy for 15 s after each beat, which spans a model's pause between calls.
 const AGENT_BEAT_MS = 3_000;
+/** Per agent, not per browser: with two at work, one beat would name whichever called first. */
 const agentBeats = new Map<string, number>();
 
 export function logToolActivity(browserId: string, tool: string, by?: { id: string; name: string }): void {
@@ -2069,8 +2075,9 @@ export function logToolActivity(browserId: string, tool: string, by?: { id: stri
   // Every call is logged; only a beat is broadcast. A tool call is not a change to the fleet, so
   // this event carries no state and the dashboard answers it without refetching anything.
   const now = Date.now();
-  if (now - (agentBeats.get(browserId) ?? 0) < AGENT_BEAT_MS) return;
-  agentBeats.set(browserId, now);
+  const who = `${browserId} ${by?.id ?? ""}`;
+  if (now - (agentBeats.get(who) ?? 0) < AGENT_BEAT_MS) return;
+  agentBeats.set(who, now);
   if (agentBeats.size > 1000) for (const [id, at] of agentBeats) if (now - at > AGENT_BEAT_MS) agentBeats.delete(id);
   hub.emitEvent("browser.agent_active", by ? { agentId: by.id, agent: by.name } : {}, browserId);
 }

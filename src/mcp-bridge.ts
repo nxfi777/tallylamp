@@ -20,6 +20,9 @@ function chromeDevtoolsBin(): string {
  * evaluate_script inside one. Without it chrome-devtools-mcp drops every chrome-extension://
  * target. Only Tallylamp's own browsers get it. A linked browser is a person's own Chrome,
  * and the extensions in it are theirs, not part of the tab they shared.
+ *
+ * The interop flag adds get_tab_id, which is how two bridges on one browser can agree on which
+ * tab is which (tab-sharing.ts). It is for the gateway and is not offered to agents.
  */
 export function bridgeSpawn(browserUrl: string, stderr: "pipe" | "ignore", opts: { websocket?: boolean; extensions?: boolean } = {}) {
   return {
@@ -29,6 +32,7 @@ export function bridgeSpawn(browserUrl: string, stderr: "pipe" | "ignore", opts:
       opts.websocket ? `--wsEndpoint=${browserUrl}` : `--browser-url=${browserUrl}`,
       "--no-usage-statistics",
       "--experimental-structured-content",
+      "--experimental-interop-tools",
       ...(opts.extensions ? ["--categoryExtensions=true"] : []),
     ],
     env: {
