@@ -190,8 +190,8 @@ describe("two agents in one real browser", { skip: !chromeAvailable, timeout: 12
 
     type Result = { isError?: boolean; content: Array<{ text?: string }> };
     let requestId = 0;
-    const connect = async (name: string) => {
-      const { agent, token } = createAgent({ name });
+    const connect = async (name: string, known?: ReturnType<typeof createAgent>) => {
+      const { agent, token } = known ?? createAgent({ name });
       const rpc = async (method: string, params: unknown, sid?: string) => {
         const response = await json(`${ctx.url}/mcp`, {
           method: "POST",
@@ -207,7 +207,7 @@ describe("two agents in one real browser", { skip: !chromeAvailable, timeout: 12
         const { result } = await rpc("tools/call", { name: tool, arguments: args }, sid);
         return { isError: Boolean(result.isError), text: result.content.map((item) => item.text ?? "").join("\n") };
       };
-      return { agent, call };
+      return { agent, token, call };
     };
     type Agent = Awaited<ReturnType<typeof connect>>;
     const found = (text: string, pattern: RegExp) => { const match = pattern.exec(text); assert.ok(match, text); return match[1]!; };
@@ -240,6 +240,17 @@ describe("two agents in one real browser", { skip: !chromeAvailable, timeout: 12
       const refused = await codex.call("click", { ...one, pageId: theirs });
       assert.ok(refused.isError && refused.text.includes("tab_in_use"), refused.text);
       assert.match((await codex.call("take_snapshot", { browserId, pageId: theirs })).text, /button "Press"/);
+
+      // Codex has an agent token, so another connection of its takes turns with this one in its tab.
+      const helper = await connect("Codex", codex);
+      const listed = (await helper.call("list_pages", { browserId })).text;
+      const same = Number(found(listed, /^(\d+): .*\/two\b(?!.*in use)/m));
+      assert.match(listed, /\/one\b.*in use by Claude/);
+      for (const [who, pageId, clicks] of [[helper, same, 2], [codex, two.pageId, 3], [helper, same, 4]] as const) {
+        const { isError, text } = await who.call("evaluate_script", { browserId, pageId, function: "() => { document.querySelector('button').click(); return { clicks }; }" });
+        assert.ok(!isError, text);
+        assert.match(text, new RegExp(`"clicks":\\s*${clicks}\\b`));
+      }
     } finally {
       await ctx.close();
       site.closeAllConnections();

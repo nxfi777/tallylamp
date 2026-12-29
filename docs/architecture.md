@@ -112,11 +112,13 @@ such as `take_snapshot` and `take_screenshot` keep working, and the MCP session
 stays open.
 
 Because every session has a child of its own, sessions in one browser do not wait
-for each other. `src/tab-sharing.ts` keeps them out of each other's tabs: the first
-session to act in a tab holds it until it has left the tab alone for three minutes
-or ends. Each child numbers the pages for itself, so tabs are told apart by the
+for each other. `src/tab-sharing.ts` keeps agents out of each other's tabs: the first
+to act in a tab holds it until it has left the tab alone for three minutes or ends.
+Each session of an OAuth app is an agent of its own there, because it is a chat. All
+the sessions of an agent token are one, because they belong to one program and may
+take turns in a tab. Each child numbers the pages for itself, so tabs are told apart by the
 `tabId` that the child's `get_tab_id` returns, which is the same through every child.
-The state is in memory, like the sessions. A client that reconnects is not held up
+The state is in memory, like the sessions. A chat that reconnects is not held up
 by its own lost session: that session's earlier work counts as the new one's.
 A new child is sent nothing but `list_pages` until Chrome has answered that. A page
 that is stuck can hold up the answer, and the child would run whatever had queued

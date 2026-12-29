@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { BrowserRow } from "../src/browsers.js";
-import { adminPrincipal, createAgent, DEFAULT_AGENT_SCOPES, updateAgent } from "../src/auth.js";
+import { adminPrincipal, createAgent, createConnectorAgent, DEFAULT_AGENT_SCOPES, issueCredential, updateAgent } from "../src/auth.js";
 import { grantsFor, letIn, request, requestBrowser, revokeGrant } from "../src/lending.js";
 import { McpGateway } from "../src/mcp.js";
 import { ago, called, TAB_HOLD_MS, TabSharing, type AgentSession } from "../src/tab-sharing.js";
@@ -18,7 +18,9 @@ import { startTestServer, json, type TestCtx } from "./helpers.js";
 const MIN = 60_000;
 
 describe("who has which tab", () => {
-  const session = (id: string, agent = id, openedAt = 0): AgentSession => ({ id, openedAt, principal: { type: "agent", id: agent, name: `${agent} (connector)` } });
+  /** A chat in an app a person signed in, and a connection of a program with an agent token. */
+  const session = (id: string, agent = id, openedAt = 0): AgentSession => ({ id, openedAt, principal: { type: "agent", id: agent, name: `${agent} (connector)`, labels: { kind: "connector" } } });
+  const program = (id: string, agent = "bot", openedAt = 0): AgentSession => ({ id, openedAt, principal: { type: "agent", id: agent, name: agent, labels: {} } });
   const setup = (...sessions: AgentSession[]) => {
     const tabs = new TabSharing();
     return { tabs, seats: sessions.map((s) => Object.assign(tabs.join("B", s, 0), { acts: true })) };
@@ -52,7 +54,7 @@ describe("who has which tab", () => {
     assert.equal(tabs.take("B", "T1", b!, 5 * MIN), null);
   });
 
-  it("does not hold a client that reconnected to what its own lost session had", () => {
+  it("does not hold a chat that reconnected to what its own lost session had", () => {
     const { tabs, seats: [lost] } = setup(session("one", "claude"));
     tabs.take("B", "T1", lost!, 1_000);
     const back = Object.assign(tabs.join("B", session("two", "claude", 2_000), 2_000), { acts: true });
@@ -60,13 +62,40 @@ describe("who has which tab", () => {
     assert.equal(tabs.take("B", "T1", back, 2_001), null);
   });
 
-  it("keeps two sessions of one agent apart while both are calling", () => {
+  it("keeps two chats in one app apart while both are calling", () => {
     const one = session("one", "claude"), two = session("two", "claude", 2_000);
     const { tabs, seats: [a, b] } = setup(one, two);
     a!.calledAt = a!.seenAt = 3_000;
     assert.equal(tabs.take("B", "T1", a!, 3_000), null);
     assert.equal(tabs.take("B", "T1", b!, 3_001), a);
     assert.equal(tabs.mark("B", "T1", two, 3_001), "in use by another session of yours");
+  });
+
+  it("takes all the connections of one program for one agent", () => {
+    const reader = program("reader"), filler = program("filler", "bot", 1);
+    const { tabs, seats: [a, b, c] } = setup(reader, filler, session("claude"));
+    // They take turns in one tab, and neither is told of the other or kept waiting.
+    for (const [seat, at] of [[a, 10], [b, 20], [a, 30], [b, 40]] as const) {
+      assert.equal(tabs.take("B", "T1", seat!, at), null);
+      tabs.done("T1", seat!, at);
+      assert.equal(tabs.mark("B", "T1", reader, at), null);
+      assert.equal(tabs.mark("B", "T1", filler, at), null);
+    }
+    const only = (me: AgentSession) => tabs.others("B", me, 41).map((s) => s.session.id);
+    assert.deepEqual([only(reader), only(filler)], [["claude"], ["claude"]]);
+    assert.deepEqual(only(c!.session), ["filler"], "to anybody else it is one agent, last seen on the connection it used last");
+
+    // The tab is the program's: reading it on either connection keeps it, and one leaving does not free it.
+    assert.equal(tabs.take("B", "T1", c!, 50), b);
+    tabs.look("T1", a!, 2 * MIN);
+    tabs.leave("B", b!);
+    assert.equal(tabs.take("B", "T1", c!, 4 * MIN), a);
+    tabs.leave("B", a!);
+    assert.equal(tabs.take("B", "T1", c!, 4 * MIN), null);
+
+    // And it is one agent when it comes to tabs that somebody else has.
+    const back = Object.assign(tabs.join("B", program("back", "bot", 4 * MIN), 4 * MIN), { acts: true });
+    assert.equal(tabs.take("B", "T1", back, 4 * MIN + 1), c);
   });
 
   it("counts neither a reader nor an agent whose access was taken back", () => {
@@ -99,6 +128,18 @@ describe("who has which tab", () => {
     assert.deepEqual(tabs.meet("B", b!, 3), [a]);
   });
 
+  it("does not introduce an agent again each time it reconnects", () => {
+    const { tabs, seats: [a] } = setup(session("claude"));
+    const next = (s: AgentSession, at: number) => Object.assign(tabs.join("B", s, at), { acts: true });
+    for (const make of [program, session]) {
+      const first = next(make("1", make.name, 1), 1);
+      assert.deepEqual(tabs.meet("B", a!, 2), [first]);
+      tabs.leave("B", first);
+      next(make("2", make.name, 3), 3);
+      assert.deepEqual(tabs.meet("B", a!, 4), []);
+    }
+  });
+
   it("knows when somebody else changed which tab is in front since the window was last looked at", () => {
     const claude = session("claude"), codex = session("codex");
     const { tabs } = setup(claude, codex);
@@ -109,6 +150,22 @@ describe("who has which tab", () => {
     assert.equal(tabs.blindTo("B", codex), null, "its own change is no surprise to it");
     tabs.looked("B", claude, 30);
     assert.equal(tabs.blindTo("B", claude), null);
+
+    // What one connection of a program has seen or done is no surprise to its others.
+    const [one, two] = [program("one"), program("two")];
+    const seats = [one, two].map((s) => tabs.join("B", s, 40));
+    assert.equal(tabs.blindTo("B", two), codex);
+    tabs.looked("B", one, 50);
+    assert.equal(tabs.blindTo("B", two), null);
+    tabs.changedFront("B", one, 60);
+    assert.equal(tabs.blindTo("B", two), null);
+    assert.equal(tabs.blindTo("B", claude), one);
+    tabs.changedFront("B", codex, 61);
+    tabs.looked("B", one, 62);
+    tabs.leave("B", seats[0]!);
+    assert.equal(tabs.blindTo("B", two), null, "it is still here on the other one");
+    tabs.leave("B", seats[1]!);
+    assert.equal(tabs.blindTo("B", two), codex, "it has gone, and what it had seen with it");
   });
 
   it("names agents and ages the way a person would", () => {
@@ -133,6 +190,7 @@ const refused = (result: Result, code: string) => {
 
 describe("two agents in one browser", { timeout: 20_000 }, () => {
   let ctx: TestCtx;
+  /** An app a person signed in, so each of its connections is a chat. Codex has an agent token. */
   let claude: ReturnType<typeof createAgent>;
   let codex: ReturnType<typeof createAgent>;
   let browserId: string;
@@ -173,7 +231,8 @@ describe("two agents in one browser", { timeout: 20_000 }, () => {
 
   beforeEach(async () => {
     ctx = await startTestServer();
-    claude = createAgent({ name: "Claude (connector)", scopes: [...DEFAULT_AGENT_SCOPES, "seed:write"] });
+    const app = createConnectorAgent({ name: "Claude (connector)", scopes: [...DEFAULT_AGENT_SCOPES, "seed:write"], labels: { kind: "connector" } });
+    claude = { agent: app, token: issueCredential("agent", app.id) };
     codex = createAgent({ name: "Codex" });
     browserId = (await ctx.browsers.create({ principal: claude.agent, via: "mcp", name: "Shared" })).id;
     letIn(ctx.browsers, adminPrincipal(), browserId, codex.agent.id, "control");
@@ -318,7 +377,7 @@ describe("two agents in one browser", { timeout: 20_000 }, () => {
     ok(await a.call("tallylamp_stop_browser", { browserId }));
   });
 
-  it("keeps two connections of one agent apart, and lets a client that reconnected carry on", async () => {
+  it("keeps two chats in one app apart, and lets one that reconnected carry on", async () => {
     const one = await connect(claude, "one"), two = await connect(claude, "two");
     await bind(one); await bind(two);
     ok(await one.call("click", { pageId: 1, uid: "1_1" }));
@@ -327,6 +386,47 @@ describe("two agents in one browser", { timeout: 20_000 }, () => {
     const back = await connect(claude, "back");
     await bind(back);
     ok(await back.call("click", { pageId: 21, uid: "1_1" }));
+  });
+
+  it("never comes between the connections of one program, and keeps others out of its tab", async () => {
+    browserId = (await ctx.browsers.create({ principal: codex.agent, via: "mcp", name: "Codex's own" })).id;
+    letIn(ctx.browsers, adminPrincipal(), browserId, claude.agent.id, "control");
+    // One connection reads a page and another fills it in, in the same tab and by turns.
+    const reader = await connect(codex, "reader"), filler = await connect(codex, "filler");
+    const said: Result[] = [];
+    const does = async (c: Conn, name: string, args?: Record<string, unknown>) => { said.push(ok(await c.call(name, args))); return said.at(-1)!; };
+    await does(reader, "tallylamp_use_browser", { browserId }); await does(filler, "tallylamp_use_browser", { browserId });
+    for (let turn = 0; turn < 2; turn++) {
+      await does(reader, "navigate_page", { pageId: 1, url: "https://example.test/" });
+      await does(reader, "evaluate_script", { pageId: 1, function: "() => 1" });
+      await does(filler, "list_pages");
+      await does(filler, "evaluate_script", { pageId: 11, function: "() => 1" });
+      await does(filler, "type_text", { pageId: 11, text: "1" });
+    }
+    await does(filler, "resize_page", { pageId: 11, width: 400, height: 800 });
+    await does(filler, "new_page", { url: "https://example.test/" });
+    assert.equal("background" in calls.at(-1)!.args, false, "in front, as for an agent alone");
+    await does(reader, "list_pages");
+    await does(reader, "tallylamp_list_browsers");
+    for (const result of said) {
+      assert.doesNotMatch(text(result), /\[tallylamp\]|in use|last used|othersAtWork/);
+      assert.ok(!result.structuredContent?.pages?.some((page) => page.note));
+    }
+
+    // To everybody else they are one agent, and either of them keeps its tab.
+    const a = await connect(claude, "claude");
+    assert.match(text(await bind(a)), /\[tallylamp\] Codex is also working/);
+    assert.match(refused(await a.call("click", { pageId: 21, uid: "1_1" }), "tab_in_use").message, /in use by Codex/);
+    await filler.leave();
+    refused(await a.call("click", { pageId: 21, uid: "1_1" }), "tab_in_use");
+    await a.leave();
+
+    // Nor does one of them keep the other from stopping their browser.
+    const again = await connect(codex, "again");
+    await bind(again);
+    ok(await again.call("click", { pageId: 31, uid: "1_1" }));
+    ok(await reader.call("tallylamp_stop_browser", { browserId }));
+    assert.equal(ctx.browsers.runtime(browserId), undefined);
   });
 
   it("goes on without the guard on a worker whose bridge cannot name its tabs yet", async () => {
@@ -438,7 +538,16 @@ describe("two agents in one browser", { timeout: 20_000 }, () => {
     assert.match(text(await a.call("tallylamp_screencast_start", { targetId: "t1" })), /already running/);
     ok(await a.call("tallylamp_screencast_stop"));
     assert.match(text(await a.call("tallylamp_screencast_stop")), /no recording is running in this browser that you started/);
-    ok(await b.call("tallylamp_screencast_stop"));
+
+    // Codex is a program: it may collect its recording on another connection, even after the first
+    // has gone. A chat's recording is nobody else's, and goes with the chat.
+    ok(await a.call("tallylamp_screencast_start", { targetId: "t1", armSeconds: 5 }));
+    await a.leave(); await b.leave();
+    const c = await connect(claude, "claude 2"), d = await connect(codex, "codex 2");
+    await bind(c); await bind(d);
+    assert.match(text(await c.call("tallylamp_screencast_stop")), /that you started/);
+    ok(await d.call("tallylamp_screencast_stop"));
+    assert.match(text(await d.call("tallylamp_screencast_stop")), /no recording is running in this browser;/);
   });
 });
 

@@ -82,7 +82,7 @@ const LIMITS = {
   width: { def: 800, min: 200, max: 1280 },
   /** Total base64 across the capture. Reached before the frame cap on a busy full-width page. */
   bytes: 3 * 1024 * 1024,
-  /** Running in one browser at a time, and kept for one session: Chrome encodes each, and its frames sit here. */
+  /** Running in one browser at a time, and kept for one agent in it: Chrome encodes each, and its frames sit here. */
   recordings: 4,
 };
 
@@ -94,7 +94,7 @@ const clamp = (v: unknown, def: number, min: number, max: number): number => {
 
 type Running = {
   browserId: string;
-  /** The MCP session recording. Two agents in one browser each have their own. */
+  /** Whose it is (whoIs in tab-sharing.ts). Two agents in one browser each have their own. */
   who: string;
   tabId?: string;
   cdp: CdpClient;
@@ -183,7 +183,7 @@ export async function startCapture(
 }> {
   const here = [...running].filter((r) => r.browserId === browserId);
   // One that ended by itself waits here to be collected. Its owner may never come back for it,
-  // so it counts against that session and not against the other agents in the browser.
+  // so it counts against that agent and not against the others in the browser.
   if (here.filter((r) => !r.stoppedBy).length >= LIMITS.recordings) throw new Error(`${LIMITS.recordings} recordings are already running in this browser; wait for one to finish`);
   if (here.filter((r) => r.who === who).length >= LIMITS.recordings) throw new Error(`you have ${LIMITS.recordings} recordings in this browser; collect one with tallylamp_screencast_stop first`);
   const maxFrames = clamp(opts.maxFrames, LIMITS.frames.def, 1, LIMITS.frames.max);
@@ -378,7 +378,7 @@ export async function stopCapture(browserId: string, who = "", tabId?: string): 
   return result;
 }
 
-/** Drop captures without returning them: a browser is stopping, or the session recording has gone. */
+/** Drop captures without returning them: a browser is stopping, or whoever was recording has gone. */
 export async function abandonCapture(of: { browserId?: string; who?: string }): Promise<void> {
   for (const rec of [...running]) {
     if (of.browserId !== undefined && rec.browserId !== of.browserId) continue;

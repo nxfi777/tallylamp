@@ -1,5 +1,8 @@
 # Tallylamp 0.14.0
 
+> If one of your programs opens several connections with the same agent token, use
+> [0.14.1](release-0.14.1.md). This release keeps them out of each other's tabs.
+
 Two or more agents can work in one browser at the same time, each in its own tab.
 This covers browsers Tallylamp runs and [linked browsers](linked-browsers.md).
 

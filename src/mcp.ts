@@ -40,7 +40,7 @@ import {
 } from "./lending.js";
 import { reportSiteAccess } from "./site-access.js";
 import { agentDesktop, authorizeAgentDesktop } from "./agent-desktop.js";
-import { ago, called, TabSharing, type Seat } from "./tab-sharing.js";
+import { ago, called, TabSharing, whoIs, type Seat } from "./tab-sharing.js";
 import { exited } from "./chrome.js";
 import { readPidLimit } from "./host-limits.js";
 import { LINKED_BRIDGE_THREADS } from "./linked-bridge.js";
@@ -155,7 +155,7 @@ const MCP_INSTRUCTIONS = `Tallylamp runs persistent headed Chrome with Chrome De
 
 When agents share this connection, pass your browserId on EVERY browser tool call, including page selection, snapshots, actions, and recording start/stop. Explicit browserId calls run independently and do not change the session default. tallylamp_create_browser and tallylamp_use_browser still change that shared default for older clients. Keep the ID returned for your browser; never rely on another agent leaving the default unchanged. After reconnecting, pass browserId again. Browser IDs select a target, not an identity or permission.
 
-Several agents can work in one browser at the same time, each in a tab of its own. Open yours with new_page and pass its pageId on every call, including recording start/stop. A tab is yours once you act in it, until you leave it alone for 3 minutes. list_pages marks the tabs other agents are using: you can read those, but acting in one is refused with tab_in_use. Page numbers belong to your connection, so never pass one to another agent or use one it gave you. Agents on this same connection count as one agent here, so nothing keeps them apart except each passing its own pageId, and their calls to one browser run one after another. All tabs share the browser's logins: do not sign out or switch accounts while others are working. A person taking control pauses every agent.
+Several agents can work in one browser at the same time, each in a tab of its own. Open yours with new_page and pass its pageId on every call, including recording start/stop. A tab is yours once you act in it, until you leave it alone for 3 minutes. list_pages marks the tabs other agents are using: you can read those, but acting in one is refused with tab_in_use. Page numbers belong to your connection, so never pass one to another agent or use one it gave you. Agents on this same connection, or with the same agent token, count as one agent here, so nothing keeps them apart except each passing its own pageId. Calls to one browser on one connection run one after another. All tabs share the browser's logins: do not sign out or switch accounts while others are working. A person taking control pauses every agent.
 
 A failed HTTP fetch is not proof that a website is inaccessible. If a fetch returns 401/403, a login page, or a browser challenge, try browser access before reporting a blocker. When saved authentication or human assistance may be needed, call tallylamp_list_browsers and reuse a suitable accessible profile with tallylamp_use_browser, or call tallylamp_create_browser if none fits. Match the project, purpose, and intended account. Open and inspect the page first; sign-in may not be needed. If sign-in, 2FA, or a CAPTCHA requires the user, request human takeover of the named browser and stop automated input until they return control. Then inspect the page before continuing. Do not promise that sign-in will resolve every block, attempt to bypass a challenge, or circumvent access restrictions.
 
@@ -1201,7 +1201,7 @@ export class McpGateway {
     return nameList(others.map((other) => called(other.session, me.session)));
   }
 
-  /** Tell a session, once each, about the other agents working in its browser. */
+  /** Tell an agent, once each, about the others working in its browser. */
   private withCompany<T>(binding: BrowserBinding | undefined, result: T): T {
     if (!binding || binding.closed || binding.access !== "control") return result;
     const others = this.tabs.meet(binding.browserId, binding.seat);
@@ -1416,7 +1416,7 @@ export class McpGateway {
           throw Err.invalid("another agent is working in this browser too, so say which page to record: pass your pageId");
         }
         const tabId = page === undefined ? undefined : await tabFor(page);
-        const started = await startCapture(id, rt.cdpUrl, { ...(args as CaptureOptions), tabId }, owner.id);
+        const started = await startCapture(id, rt.cdpUrl, { ...(args as CaptureOptions), tabId }, whoIs(owner));
         logToolActivity(id, "screencast_start", session.principal);
         this.browsers.touch(id);
         return {
@@ -1435,7 +1435,7 @@ export class McpGateway {
           ],
         };
       }
-      const result = await stopCapture(id, owner.id, args.pageId === undefined ? undefined : await tabFor(args.pageId as number));
+      const result = await stopCapture(id, whoIs(owner), args.pageId === undefined ? undefined : await tabFor(args.pageId as number));
       logToolActivity(id, "screencast_stop", session.principal);
       this.browsers.touch(id);
       const summary = {
@@ -2184,6 +2184,8 @@ export class McpGateway {
     if (!s) return;
     this.sessions.delete(id);
     s.closed = true;
+    // A chat's recordings go with it. A program may collect its own on another connection, so
+    // those are not under this session's ID (whoIs) and stay until the browser stops.
     await abandonCapture({ who: id });
     for (const binding of [...s.bindings.values()]) await this.disposeBinding(s, binding);
     try {

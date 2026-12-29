@@ -6,8 +6,14 @@
  * through a form. The control lease used to prevent that by shutting the second agent out of the
  * whole browser. This gives the same protection one tab at a time.
  *
- * The first session to act in a tab has it, until it has left that tab alone for TAB_HOLD_MS.
- * Looking reserves nothing, and anyone may look at any tab. A session's tabs go when it does.
+ * The first agent to act in a tab has it, until it has left that tab alone for TAB_HOLD_MS.
+ * Looking reserves nothing, and anyone may look at any tab. An agent's tabs go when it does.
+ *
+ * Who is one agent here depends on how it signed in. An app a person connected (Claude, Codex,
+ * ChatGPT) has a session for each chat, so each of its sessions is an agent of its own. An agent
+ * token belongs to one program, which may hold several connections that take turns in one tab:
+ * one reads the page, another fills it in. So all the sessions of a token are one agent, and
+ * nothing here ever comes between them.
  *
  * Subagents that share one MCP connection are one session here and cannot be told apart. They
  * are kept apart by passing their own pageId, which every page tool requires.
@@ -17,7 +23,18 @@
 export const TAB_HOLD_MS = 3 * 60_000;
 
 /** The part of an MCP session that decides whose work is whose. */
-export type AgentSession = { id: string; openedAt: number; principal: { type: string; id: string; name: string } };
+export type AgentSession = {
+  id: string;
+  openedAt: number;
+  principal: { type: string; id: string; name: string; labels?: Record<string, string> };
+};
+
+const account = ({ principal }: AgentSession): string => `${principal.type}:${principal.id}`;
+const sameAccount = (a: AgentSession, b: AgentSession): boolean => account(a) === account(b);
+
+/** Who a session is: a chat of its own, or the one program behind every session with its token. */
+export const whoIs = (session: AgentSession): string =>
+  session.principal.labels?.kind === "connector" ? session.id : account(session);
 
 type Use = { calledAt: number; seenAt: number };
 
@@ -28,24 +45,28 @@ export class Seat {
   seenAt: number;
   /** A reader has no tabs, blocks nobody and is not counted as working. */
   acts = false;
+  /** Whose seat it is (whoIs). */
+  readonly who: string;
   /** By the tab's own id, which is the same through every bridge. Page numbers are not. */
-  readonly tabs = new Map<string, Use>();
-  /** Sessions this one has already been told about. */
-  readonly met = new Set<string>();
+  readonly tabs: Map<string, Use>;
+  /** The accounts this one has already been told about. */
+  readonly met: Set<string>;
 
-  constructor(readonly session: AgentSession, now = Date.now()) {
+  /** `mate` is another seat of the same agent's in this browser. What is one's is the other's. */
+  constructor(readonly session: AgentSession, mate?: Seat, now = Date.now()) {
     this.calledAt = this.seenAt = now;
+    this.who = whoIs(session);
+    this.tabs = mate?.tabs ?? new Map();
+    this.met = mate?.met ?? new Set();
   }
 }
 
 type Room = {
   seats: Set<Seat>;
-  /** Who last changed what is in front, and when each session last looked at the window. */
+  /** Who last changed what is in front, and when each agent last looked at the window. */
   front?: { by: AgentSession; at: number };
   looked: Map<string, number>;
 };
-
-const sameAgent = (a: AgentSession, b: AgentSession) => a.principal.type === b.principal.type && a.principal.id === b.principal.id;
 
 export class TabSharing {
   private readonly rooms = new Map<string, Room>();
@@ -56,46 +77,55 @@ export class TabSharing {
   join(browserId: string, session: AgentSession, now = Date.now()): Seat {
     let room = this.rooms.get(browserId);
     if (!room) this.rooms.set(browserId, (room = { seats: new Set(), looked: new Map() }));
-    const seat = new Seat(session, now);
+    const who = whoIs(session);
+    const seat = new Seat(session, [...room.seats].find((s) => s.who === who), now);
     room.seats.add(seat);
     return seat;
   }
 
   leave(browserId: string, seat: Seat): void {
     const room = this.rooms.get(browserId);
-    room?.seats.delete(seat);
-    room?.looked.delete(seat.session.id);
-    if (room && !room.seats.size) this.rooms.delete(browserId);
+    if (!room) return;
+    room.seats.delete(seat);
+    if (![...room.seats].some((s) => s.who === seat.who)) room.looked.delete(seat.who);
+    if (!room.seats.size) this.rooms.delete(browserId);
   }
 
   /**
    * Whether something `other` did at `calledAt` still counts against `me`.
    *
-   * A client that loses its connection comes back as a new session with the same credentials,
+   * A chat that loses its connection comes back as a new session with the same credentials,
    * and its old session stays open until it is reaped. The old one never calls again, so work
-   * of the same agent's from before this session opened is this session's own.
+   * of the same app's from before this session opened is this session's own.
    */
   private counts(other: AgentSession, me: AgentSession, use: Use, now: number): boolean {
-    if (other.id === me.id || now - use.seenAt >= TAB_HOLD_MS) return false;
-    return !sameAgent(other, me) || use.calledAt > me.openedAt;
+    if (now - use.seenAt >= TAB_HOLD_MS) return false;
+    return !sameAccount(other, me) || use.calledAt > me.openedAt;
   }
 
+  /** Everyone else who can act here, each as the seat they used last. */
   private rivals(browserId: string, me: AgentSession): Seat[] {
-    const seats = [...(this.rooms.get(browserId)?.seats ?? [])];
-    return seats.filter((s) => s.acts && s.session.id !== me.id && this.mayAct(browserId, s.session));
+    const mine = whoIs(me);
+    const latest = new Map<string, Seat>();
+    for (const s of this.rooms.get(browserId)?.seats ?? []) {
+      if (!s.acts || s.who === mine || !this.mayAct(browserId, s.session)) continue;
+      const known = latest.get(s.who);
+      if (!known || s.seenAt > known.seenAt) latest.set(s.who, s);
+    }
+    return [...latest.values()];
   }
 
-  /** The other sessions working in this browser now. */
+  /** Everyone else at work in this browser now. */
   others(browserId: string, me: AgentSession, now = Date.now()): Seat[] {
     return this.rivals(browserId, me).filter((s) => this.counts(s.session, me, s, now));
   }
 
-  /** Whether another agent has a seat here at all, working or idle. */
+  /** Whether anyone else has a seat here at all, working or idle. */
   shared(browserId: string, me: AgentSession): boolean {
     return this.rivals(browserId, me).length > 0;
   }
 
-  /** The other session that has this tab now, if one does. */
+  /** Whoever else has this tab now, if anyone does. */
   holder(browserId: string, tab: string, me: AgentSession, now = Date.now()): Seat | null {
     return this.rivals(browserId, me).find((s) => {
       const use = s.tabs.get(tab);
@@ -108,12 +138,12 @@ export class TabSharing {
     const other = this.holder(browserId, tab, seat.session, now);
     if (other) return other;
     // It changed hands, so whoever had it before must not get it back by looking at it.
-    for (const s of this.rooms.get(browserId)?.seats ?? []) if (s !== seat) s.tabs.delete(tab);
+    for (const s of this.rooms.get(browserId)?.seats ?? []) if (s.who !== seat.who) s.tabs.delete(tab);
     seat.tabs.set(tab, { calledAt: now, seenAt: now });
     return null;
   }
 
-  /** Look at a tab. Keeps it if it is this session's already, and never takes it. */
+  /** Look at a tab. Keeps it if it is this agent's already, and never takes it. */
   look(tab: string, seat: Seat, now = Date.now()): void {
     if (seat.tabs.has(tab)) seat.tabs.set(tab, { calledAt: now, seenAt: now });
   }
@@ -129,20 +159,20 @@ export class TabSharing {
   mark(browserId: string, tab: string, me: AgentSession, now = Date.now()): string | null {
     const other = this.holder(browserId, tab, me, now);
     if (other) return `in use by ${called(other.session, me)}`;
-    const last = this.rivals(browserId, me).find((s) => s.tabs.has(tab) && !sameAgent(s.session, me));
+    const last = this.rivals(browserId, me).find((s) => s.tabs.has(tab) && !sameAccount(s.session, me));
     return last ? `last used by ${called(last.session, me)} ${ago(now - last.tabs.get(tab)!.seenAt)}` : null;
   }
 
-  /** The others this session has not been told about yet. Each is returned once. */
+  /** The others this agent has not been told about yet. Once for each, however often they reconnect. */
   meet(browserId: string, seat: Seat, now = Date.now()): Seat[] {
-    const fresh = this.others(browserId, seat.session, now).filter((s) => !seat.met.has(s.session.id));
-    for (const s of fresh) seat.met.add(s.session.id);
+    const fresh = this.others(browserId, seat.session, now).filter((s) => !seat.met.has(account(s.session)));
+    for (const s of fresh) seat.met.add(account(s.session));
     return fresh;
   }
 
   /**
    * Native input goes to whatever is in front, so it has to know when another agent changed that.
-   * `looked` is a session seeing the whole window; `blindTo` is who has moved it since.
+   * `looked` is an agent seeing the whole window; `blindTo` is who has moved it since.
    */
   changedFront(browserId: string, by: AgentSession, now = Date.now()): void {
     const room = this.rooms.get(browserId);
@@ -150,19 +180,20 @@ export class TabSharing {
   }
 
   looked(browserId: string, me: AgentSession, now = Date.now()): void {
-    this.rooms.get(browserId)?.looked.set(me.id, now);
+    this.rooms.get(browserId)?.looked.set(whoIs(me), now);
   }
 
   blindTo(browserId: string, me: AgentSession): AgentSession | null {
     const room = this.rooms.get(browserId);
-    if (!room?.front || room.front.by.id === me.id) return null;
-    return (room.looked.get(me.id) ?? 0) <= room.front.at ? room.front.by : null;
+    const mine = whoIs(me);
+    if (!room?.front || whoIs(room.front.by) === mine) return null;
+    return (room.looked.get(mine) ?? 0) <= room.front.at ? room.front.by : null;
   }
 }
 
 /** How one session refers to another when talking to its agent. */
 export function called(other: AgentSession, me: AgentSession): string {
-  if (sameAgent(other, me)) return "another session of yours";
+  if (sameAccount(other, me)) return "another session of yours";
   return other.principal.name.replace(/\s*\(connector\)$/, "") || "another agent";
 }
 

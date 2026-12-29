@@ -80,7 +80,7 @@ Each agent needs access to the browser first: see
 - **Open a tab with `new_page` and pass its `pageId` on every call.** While
   another agent is working in the browser, `new_page` opens the tab in the
   background unless told otherwise, so it does not cover theirs.
-- **Acting in a tab reserves it.** The first session to click, type, navigate or
+- **Acting in a tab reserves it.** The first agent to click, type, navigate or
   run a script in a tab has it until it leaves the tab alone for three minutes or
   disconnects. Anyone else who acts there gets a `tab_in_use` error naming the
   agent. Reading a tab is always allowed and reserves nothing.
@@ -91,12 +91,21 @@ Each agent needs access to the browser first: see
   `others_at_work`. Use `emulate` to change the size of one page.
 - **A person who takes control has the browser alone.** Every agent waits.
 
+Who counts as one agent depends on how it signed in:
+
+- **An app you signed in**, such as Claude, Codex or ChatGPT, is a separate agent in
+  every MCP session it opens, normally one for each chat. Two chats in the same app
+  are kept out of each other's tabs.
+- **An agent token** is one agent, however many sessions use it. A program can read
+  a page on one connection and fill it in on another. Give two programs a token
+  each if they should be kept apart.
+- **Subagents that share one session** are one agent. Only their own `pageId` keeps
+  them apart, and their calls to one browser take turns.
+
 What to know before relying on it:
 
 - Page IDs belong to one MCP session. The same tab can have a different ID in
   another session, so agents must not pass them to each other.
-- Agents that share one session, such as subagents, count as one. Only their own
-  `pageId` keeps them apart, and their calls to one browser take turns.
 - Every tab shares the browser's cookies and logins. If one agent signs out of a
   site, the others are signed out too.
 - An open `alert`, `confirm` or `prompt` freezes its page for every agent. Agents
@@ -106,7 +115,7 @@ What to know before relying on it:
   for a site that never answers holds it up in the same way.
 - A page a click opens belongs to nobody until an agent acts in it.
 - An agent sees the console messages logged after it connected, not earlier ones.
-- `tallylamp_desktop_action` goes to whatever is in front. If another session has
+- `tallylamp_desktop_action` goes to whatever is in front. If another agent has
   changed that since the agent's last `tallylamp_desktop_screenshot`, the action
   is refused until it takes a new one.
 
