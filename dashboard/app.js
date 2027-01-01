@@ -3851,7 +3851,8 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
       const p = at(e);
       if (!p) return;
       e.preventDefault();
-      img.focus();
+      // Scrolling the picture into view here moves it under the mouse, and the release lands elsewhere.
+      img.focus({ preventScroll: true });
       send({ type: "mouse", event: "mousePressed", button: CDP_BUTTON[e.button] || "left", buttons: e.buttons, clickCount: e.detail || 1, modifiers: mouseMods(e), ...p });
     };
     img.onmouseup = (e) => {
