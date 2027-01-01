@@ -51,6 +51,7 @@ describe("what a worker runs on a browser's display", () => {
       { action: "move", x: 10, y: 20 }, { action: "click", x: 1, y: 2 }, { action: "click", x: 1, y: 2, button: "right", doubleClick: true },
       { action: "scroll", x: 5, y: 5, deltaY: 250 }, { action: "type", text: "héllo --window 1; $(id)" }, { action: "key", keys: ["Control", "l"] },
       { action: "key", keys: ["Shift", "F5"] }, { action: "openExtensions" },
+      { action: "drag", path: [{ x: 1, y: 2 }, { x: 300, y: 4 }], durationMs: 400 },
     ].flatMap((input) => {
       const c = agentDesktopCommand(input, size);
       return c.release.length ? [c.args, c.release] : [c.args];

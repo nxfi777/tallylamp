@@ -2,7 +2,7 @@ import { it } from "node:test";
 import assert from "node:assert/strict";
 import { WebSocket } from "ws";
 import { startTestServer, json } from "./helpers.js";
-import { CdpClient, browserWsUrl, listPages } from "../src/cdp.js";
+import { CdpClient, browserWsUrl, evaluate, listPages } from "../src/cdp.js";
 import { getAgent } from "../src/auth.js";
 import { agentDesktop } from "../src/agent-desktop.js";
 
@@ -135,6 +135,27 @@ it("captures real Xvfb frames and types through Chrome's native address bar", {
     await agentDesktop(ctx.browsers, owner, id, { action: "click", x: 640, y: 450 }, false);
     await agentDesktop(ctx.browsers, owner, id, { action: "click", x: 640, y: 450 }, false);
     await titled("clicks:4");
+    // A drag is one xdotool command: press, follow the path, release. A slider shows all three.
+    // It moves only while the button is held, and reports "change" only once it is let go.
+    const page = new CdpClient(await browserWsUrl(rt.cdpUrl));
+    await page.connect();
+    let origin: { x: number; y: number };
+    try {
+      origin = await evaluate(page, `(() => {
+        document.body.innerHTML = '<input type="range" min="0" max="100" value="0" style="position:fixed;left:100px;top:300px;width:600px;height:20px;margin:0">';
+        const slider = document.querySelector("input");
+        let steps = 0;
+        slider.addEventListener("input", () => { steps++; });
+        slider.addEventListener("change", () => { document.title = "dropped:" + slider.value + ":" + (steps > 3 ? "followed" : "jumped"); });
+        document.title = "slider";
+        return { x: screenX + (outerWidth - innerWidth) / 2, y: screenY + outerHeight - innerHeight };
+      })()`) as { x: number; y: number };
+    } finally { await page.close(); }
+    await titled("slider");
+    const path = Array.from({ length: 11 }, (_, i) => ({ x: Math.round(origin.x + 108 + i * 29.2), y: Math.round(origin.y + 310) }));
+    await agentDesktop(ctx.browsers, owner, id, { action: "drag", path, durationMs: 500 }, false);
+    await until(async () => (await listPages(rt.cdpUrl)).some(p => /^dropped:(4[5-9]|5[0-5]):followed$/.test(p.title)),
+      "the slider to be dropped half way", async () => (await listPages(rt.cdpUrl)).map(p => p.title));
   } finally {
     ws?.terminate();
     await ctx.close();

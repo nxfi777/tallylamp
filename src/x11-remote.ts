@@ -35,14 +35,14 @@ export function xFrame(type: number, payload: Buffer): Buffer {
 
 const int = (s: string | undefined, max: number) => s !== undefined && /^\d{1,6}$/.test(s) && Number(s) <= max;
 
-const XDOTOOL_COMMANDS = new Set(["mousemove", "mousedown", "mouseup", "click", "key", "keydown", "keyup", "type"]);
+const XDOTOOL_COMMANDS = new Set(["mousemove", "mousedown", "mouseup", "click", "key", "keydown", "keyup", "type", "sleep"]);
 // One part of a keysym argument such as "Control_L+U006c". desktopKey() makes U+hex for any
 // character and names the rest; "ctrl" and single letters come from the fixed chords in
 // agent-desktop.ts. No part can spell an xdotool command, which is what matters: xdotool
 // reads a command name anywhere in the list as the start of the next command.
 const KEYSYM_PART = new RegExp(`^(U[0-9a-f]{4,6}|F([1-9]|1[0-2])|[a-z]|ctrl|${[...KEYSYMS].join("|")}|(Shift|Control|Alt|Super)_[LR])$`);
 
-/** Pointer moves, button and key presses, and typed text. Never a command that runs anything. */
+/** Pointer moves, button and key presses, the pauses in a drag, and typed text. Never a command that runs anything. */
 export function allowedXdotool(args: readonly string[]): boolean {
   let i = 0;
   if (!args.length) return false;
@@ -65,7 +65,11 @@ export function allowedXdotool(args: readonly string[]): boolean {
       else if (args[i]?.startsWith("-")) return false;
       return i < args.length;
     }
-    if (command === "mousemove") {
+    if (command === "sleep") {
+      // The pauses inside a drag. Two seconds at most each; the caller stops the whole command at three.
+      if (!/^[012]\.\d{3}$/.test(args[i] ?? "")) return false;
+      i++;
+    } else if (command === "mousemove") {
       if (!int(args[i], 100_000) || !int(args[i + 1], 100_000)) return false;
       i += 2;
     } else if (command === "mousedown" || command === "mouseup" || command === "click") {

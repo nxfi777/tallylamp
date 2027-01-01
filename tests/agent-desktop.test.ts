@@ -39,6 +39,32 @@ describe("atomic native input", () => {
   });
 });
 
+describe("dragging", () => {
+  const drag = (input: object) => agentDesktopCommand({ action: "drag", ...input }, size);
+  it("presses, follows the path and releases in one command", () => {
+    const c = drag({ path: [{ x: 10, y: 20 }, { x: 60, y: 20.4 }, { x: 110, y: 22 }], durationMs: 500 });
+    assert.deepEqual(c.args, ["mousemove", "10", "20", "mousedown", "1", "sleep", "0.040",
+      "sleep", "0.250", "mousemove", "60", "20", "sleep", "0.250", "mousemove", "110", "22", "sleep", "0.040", "mouseup", "1"]);
+    assert.deepEqual(c.release, ["mouseup", "1"]);
+    assert.equal(drag({ path: [{ x: 1, y: 1 }, { x: 2, y: 2 }], button: "right" }).args.at(-1), "3");
+  });
+  it("is something a worker runs, at both ends of its limits", () => {
+    const long = Array.from({ length: 64 }, (_, i) => ({ x: i * 10, y: 5 }));
+    for (const input of [{ path: long, durationMs: 2000 }, { path: long.slice(0, 2), durationMs: 2000 }, { path: long.slice(0, 2), durationMs: 0 }]) {
+      assert.ok(allowedXdotool(drag(input).args), JSON.stringify(input));
+    }
+    for (const pause of ["3.000", "1", "-1.000", "0.04;id", "inf", "9999"]) assert.equal(allowedXdotool(["sleep", pause]), false, pause);
+    assert.equal(allowedXdotool(["sleep"]), false);
+  });
+  it("refuses a path it can't follow", () => {
+    const ok = { x: 1, y: 1 };
+    for (const input of [{}, { path: [ok] }, { path: [ok, { x: 2560, y: 1 }] }, { path: [ok, { x: "2", y: 1 }] }, { path: [ok, null] },
+      { path: Array.from({ length: 65 }, () => ok) }, { path: [ok, ok], durationMs: 2001 }, { path: [ok, ok], durationMs: NaN }, { path: [ok, ok], button: "constructor" }]) {
+      assert.throws(() => drag(input), /path|durationMs|button/, JSON.stringify(input));
+    }
+  });
+});
+
 describe("agent native access", () => {
   let ctx: TestCtx;
   let owner: ReturnType<typeof createAgent>;
