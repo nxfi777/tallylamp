@@ -6,12 +6,15 @@ import vm from "node:vm";
 import { extensionFrameIn, extensionUrl, guard, onServer, siteOf, withinSite } from "../extension/guard.js";
 // @ts-expect-error plain JS shipped in the extension
 import { normalizeServer } from "../extension/address.js";
+// @ts-expect-error plain JS shipped in the extension
+import { sentence, sizeText } from "../extension/upload.js";
 
 type Frame = Record<string, unknown>;
 type Activity = { kind: string; n: number; key?: string; where?: string };
 type State = {
   link: string; releaseAt: number | null; error: string | null; notice: string | null; noticeKind: string | null; noticeTabId: number | null;
   shared: Array<{ tabId: number; since: number; activity: Activity[] }>;
+  files: Array<{ id: string; name: string; size: number; from: string | null }> | null;
 };
 const workerSource = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8").replace(/^import .*;\n/gm, "");
 const tabIds = [11, 22, 33];
@@ -150,7 +153,7 @@ async function worker(session: { releaseAt?: number } = {}, local: Record<string
   await state();
   return {
     sockets: Socket.instances, detached, debuggerCalls, state, storedSession, storedLocal, flush, publications, badge, panelOpened, tabsById, groups, ungrouped,
-    send: (msg: Frame) => new Promise<{ ok: boolean; state: State }>(resolve => receive(msg, {}, resolve as (value: unknown) => void)),
+    send: (msg: Frame) => new Promise<{ ok: boolean; state: State; result?: Frame; error?: string }>(resolve => receive(msg, {}, resolve as (value: unknown) => void)),
     shortcut: (name: string, tab: Frame) => shortcut(name, tab),
     detachByChrome: (tabId: number, reason: string) => detachedByChrome({ tabId }, reason),
     update: (tabId: number, change: Frame, tab: Frame) => updated(tabId, change, tab),
@@ -499,13 +502,64 @@ describe("Tallylamp Link keeps the group to shared tabs", () => {
   });
 });
 
+describe("Tallylamp Link files", () => {
+  it("says it takes files, and counts the waiting ones on the toolbar when nothing is shared", async () => {
+    const ext = await worker();
+    const server = ext.sockets[0];
+    server.welcome();
+    assert.equal(server.sent[0].files, true);
+    assert.equal((await ext.state()).files, null, "a server from before files never says it has any");
+    server.message({ event: "files", waiting: [{ id: "a", name: "report.pdf", size: 10, from: "Scout", at: "extra" }, { id: "b", name: "x", size: 0, from: null }] });
+    await ext.flush();
+    assert.deepEqual((await ext.state()).files, [{ id: "a", name: "report.pdf", size: 10, from: "Scout" }, { id: "b", name: "x", size: 0, from: null }]);
+    assert.equal(ext.badge.text, "3", "what the agent has comes before what waits");
+    assert.equal(ext.badge.title, "Tallylamp Link: sharing 3 tabs with your agent, and 2 files are waiting for you");
+    await ext.action("stopAll");
+    await ext.flush();
+    assert.deepEqual([ext.badge.text, ext.badge.title], ["↓2", "Tallylamp Link: 2 files are waiting for you"]);
+    server.dnsFailure();
+    await ext.flush();
+    assert.deepEqual([ext.badge.text, ext.badge.title, (await ext.state()).files], ["", "Tallylamp Link", null]);
+  });
+
+  it("asks the server about a file and passes on the answer, or why there is none", async () => {
+    const ext = await worker();
+    const server = ext.sockets[0];
+    assert.match((await ext.send({ type: "saveFile", id: "a" })).error!, /Not connected to your server/);
+    server.welcome();
+    server.message({ event: "files", waiting: [] });
+    const asks = async (msg: Frame) => {
+      const answer = ext.send(msg);
+      await ext.flush();
+      return { answer, sent: server.sent.at(-1)! };
+    };
+    const sending = await asks({ type: "sendFile", name: "cv.pdf", size: 3, path: "/Users/me/cv.pdf" });
+    assert.deepEqual(sending.sent, { ask: 1, method: "files.send", params: { name: "cv.pdf", size: 3 } });
+    const saving = await asks({ type: "saveFile", id: "a" });
+    assert.deepEqual(saving.sent, { ask: 2, method: "files.save", params: { id: "a" } });
+    server.message({ event: "answer", ask: 2, error: "that file is no longer here" });
+    server.message({ event: "answer", ask: 1, result: { url: "/u/1", direct: null } });
+    assert.deepEqual({ ...(await sending.answer).result }, { url: "/u/1", direct: null });
+    assert.equal((await saving.answer).error, "that file is no longer here");
+
+    const unanswered = await asks({ type: "dismissFile", id: "a" });
+    await ext.advance(20_000);
+    assert.match((await unanswered.answer).error!, /didn't answer/);
+    const cut = await asks({ type: "dismissFile", id: "a" });
+    server.dnsFailure();
+    assert.match((await cut.answer).error!, /connection to your server dropped/);
+  });
+});
+
 describe("Tallylamp Link panel connection status", () => {
-  it("carries the dashboard's orb files unchanged", () => {
+  it("carries the dashboard's own files unchanged", () => {
     for (const file of ["orbs.js", "thinking-orbs.js", "thinking-orbs.LICENSE"]) {
       const theirs = readFileSync(new URL(`../dashboard/vendor/${file}`, import.meta.url), "utf8");
       const ours = readFileSync(new URL(`../extension/vendor/${file}`, import.meta.url), "utf8");
       assert.equal(ours, theirs, `extension/vendor/${file} has drifted from dashboard/vendor/${file}; copy it across`);
     }
+    const [theirs, ours] = ["dashboard", "extension"].map((dir) => readFileSync(new URL(`../${dir}/upload.js`, import.meta.url), "utf8"));
+    assert.equal(ours, theirs, "extension/upload.js has drifted from dashboard/upload.js; copy it across");
   });
 
   it("updates only the clock text and suspends its timer while hidden", () => {
@@ -546,7 +600,7 @@ describe("Tallylamp Link panel connection status", () => {
       const app = new Element();
       await vm.runInNewContext(`(async () => { ${source}\n })()`, {
         document: { getElementById: () => app, createElement: () => new Element(), activeElement: null, addEventListener() {} },
-        location: { search: `?demo=${demo}` }, URLSearchParams, onServer, siteOf, normalizeServer, orb: () => new Element(),
+        location: { search: `?demo=${demo}` }, URLSearchParams, onServer, siteOf, normalizeServer, orb: () => new Element(), sentence, sizeText,
         clearInterval: () => {}, setInterval: () => 1,
       });
       return app.textContent;
@@ -578,7 +632,7 @@ describe("Tallylamp Link panel connection status", () => {
       const app = new Element();
       await vm.runInNewContext(`(async () => { ${source.replace(/^import .*;\n/gm, "")}\n })()`, {
         document: { getElementById: () => app, createElement: () => new Element(), activeElement: null, addEventListener() {} },
-        location: { search: `?demo=${demo}` }, URLSearchParams, onServer, siteOf, normalizeServer, orb: () => new Element(),
+        location: { search: `?demo=${demo}` }, URLSearchParams, onServer, siteOf, normalizeServer, orb: () => new Element(), sentence, sizeText,
         clearInterval: () => {}, setInterval: () => 1,
       });
       texts[demo] = app.textContent;
@@ -591,5 +645,9 @@ describe("Tallylamp Link panel connection status", () => {
     assert.doesNotMatch(texts["other-extension"], /Share this tab/, "one way forward, not two");
     assert.match(texts.unshareable, /Share one of these instead/);
     assert.match(texts["notice-left"], /Go to the tab/);
+    assert.match(texts.files, /Sent to you1Q3 forecast\.pdf1\.2 MB from Scout.*Save.*Send a file to your agent/);
+    assert.match(texts["files-many"], /Sent to you50Show all/);
+    assert.match(texts.sending, /Sent\. Your agent can use it now\..*Sending, 42%\. Keep this panel open\..*Waiting for the one before it.*zip it first\.video\.mov.*Try again/);
+    for (const away of ["offline", "connecting", "shared-connecting"]) assert.doesNotMatch(texts[away], /Send a file/, away);
   });
 });

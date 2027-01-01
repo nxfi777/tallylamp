@@ -1,4 +1,5 @@
 import { orb } from "./vendor/orbs.js";
+import { droppedFiles, sendFile, sentence, sizeText } from "./upload.js";
 
 const app = document.getElementById("app");
 
@@ -14,7 +15,13 @@ function teardownViewer() {
   viewer = null;
 }
 
-window.addEventListener("beforeunload", teardownViewer);
+window.addEventListener("beforeunload", (e) => {
+  // A file on its way goes with the page, so the browser asks first. The answer may be to stay,
+  // and then the live view has to still be there: pagehide is the one that means leaving.
+  if (uploads.some((up) => up.state === "queued" || up.state === "sending")) e.preventDefault();
+  else teardownViewer();
+});
+window.addEventListener("pagehide", teardownViewer);
 
 // Held in state, not only in the DOM. refresh() reports a partial failure and the render that
 // immediately follows it used to rebuild the layout and throw the message away — so the messages
@@ -157,6 +164,7 @@ function askFor(title, fields, submitLabel, submit, { description } = {}) {
           controls.forEach((el) => { el.disabled = true; });
           const button = form.querySelector('button[type="submit"]');
           const hold = submit ? holdButton(button, submitLabel.startsWith("Create") ? "Creating…"
+            : submitLabel === "Connect" ? "Connecting…"
             : submitLabel.startsWith("Replace") ? "Replacing…"
             : submitLabel.includes("sign-out") ? "Signing out…" : "Saving…") : null;
           error.textContent = "";
@@ -377,7 +385,7 @@ function toastStack() {
   return stack.firstChild;
 }
 
-function toast(message, { detail, undo, ms = undo ? 8000 : 5000 } = {}) {
+function toast(message, { detail, undo, action = undo && { label: "Undo", run: undo }, ms = action ? 8000 : 5000 } = {}) {
   const live = toastStack();
   let timer = 0;
   let left = ms;
@@ -391,7 +399,7 @@ function toast(message, { detail, undo, ms = undo ? 8000 : 5000 } = {}) {
   const bar = h("span", { class: "toast-bar", "aria-hidden": "true", style: `animation-duration: ${ms}ms` });
   const el = h("div", { class: "toast" },
     h("div", { class: "toast-body" }, h("div", { class: "toast-t" }, message), detail ? h("div", { class: "toast-d" }, detail) : null),
-    undo ? h("button", { class: "btn sm", type: "button", onClick: () => { dismiss(); undo(); } }, "Undo") : null,
+    action ? h("button", { class: "btn sm", type: "button", onClick: () => { dismiss(); action.run(); } }, action.label) : null,
     h("button", { class: "toast-x", type: "button", "aria-label": "Dismiss", onClick: dismiss }, icon(ICON_CLOSE)),
     bar);
   const hold = () => { clearTimeout(timer); left -= Date.now() - started; bar.style.animationPlayState = "paused"; };
@@ -956,6 +964,10 @@ const ICON_INBOX = '<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12
 const ICON_BOT = '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>';
 const ICON_LAYERS = '<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>';
 const ICON_SERVER = '<rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 6h.01"/><path d="M6 18h.01"/>';
+const ICON_FOLDER = '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>';
+const ICON_DOWNLOAD = '<path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/>';
+const ICON_LINK = '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>';
+const ICON_TRASH = '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>';
 const ICON_PHONE = '<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>';
 const ICON_ROUTER = '<rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6.01 18H6"/><path d="M10.01 18H10"/><path d="M15 10v4"/><path d="M17.84 7.17a4 4 0 0 0-5.66 0"/><path d="M20.66 4.34a8 8 0 0 0-11.31 0"/>';
 const ICON_SHIELD = '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>';
@@ -2540,6 +2552,527 @@ function segmented(label, options, selected, onSelect) {
   return h("div", { class: "seg", role: "group", "aria-label": label }, ...buttons);
 }
 
+/**
+ * Files on their way from this page to a browser. Kept outside the page that shows them, which is
+ * rebuilt whenever something about the browser changes and can be left while a large one is going.
+ */
+const uploads = [];
+const UPLOADS_AT_ONCE = 3;
+/** The Files tab of the browser page that is open. */
+let filesPane = null;
+/** What each browser's list said last, so a page that is rebuilt starts from it. */
+const filesSeen = new Map();
+
+/** Send files to a browser, a few at a time. `quiet` is for a dialog that says how it went itself. */
+function addFiles(b, files, quiet = false) {
+  const added = [...files].map((file) => queueUpload({ b, file, quiet, name: file.name }));
+  uploads.push(...added);
+  startUploads();
+  return added;
+}
+
+/** Waiting its turn, the first time or once more. */
+function queueUpload(up) {
+  Object.assign(up, { state: "queued", share: 0, error: "", unreadable: false });
+  up.settled = new Promise((resolve) => { up.settle = resolve; });
+  return up;
+}
+
+function startUploads() {
+  for (const up of uploads.filter((u) => u.state === "queued")) {
+    if (uploads.filter((u) => u.state === "sending").length >= UPLOADS_AT_ONCE) break;
+    up.state = "sending";
+    const job = sendFile(up.file, {
+      server: location.origin,
+      open: ({ name, size }) => api(`/api/v1/browsers/${up.b.id}/files`, { method: "POST", body: { name, size } }),
+      moved: (share) => { up.share = share; up.paint?.(); },
+    });
+    up.cancel = job.cancel;
+    void job.done.then(async (name) => {
+      up.name = name;
+      const pane = filesPane?.id === up.b.id ? filesPane : null;
+      // Its row goes once the list has the file, so nothing blinks out in between.
+      await pane?.load();
+      if (up.state !== "sending") return;
+      endUpload(up, "sent");
+      if (!up.quiet && !pane?.visible()) toast(`${name} added`, { detail: `It is in ${up.b.name}'s files.` });
+    }, (e) => {
+      if (up.state !== "sending") return;
+      up.state = "failed";
+      up.error = sentence(e.message);
+      up.unreadable = e.unreadable === true;
+      up.settle(up);
+      if (!up.quiet && !(filesPane?.id === up.b.id && filesPane.visible())) flash(`${up.file.name} was not sent to ${up.b.name}. ${up.error}`);
+      startUploads();
+    });
+  }
+  // The rows in a dialog, which the pane behind it does not list.
+  for (const up of uploads) up.paint?.();
+  filesPane?.paint();
+}
+
+/** Done with, or given up on. */
+function endUpload(up, state) {
+  if (up.state === "sending" && state !== "sent") up.cancel();
+  up.state = state;
+  const at = uploads.indexOf(up);
+  if (at >= 0) uploads.splice(at, 1);
+  // The dialog that waits for several keeps showing the ones that have arrived.
+  if (state === "sent") up.paint?.();
+  else up.el?.remove();
+  up.settle(up);
+  startUploads();
+}
+
+/**
+ * Where a file dropped on this page goes. Without one the tab opens the file, and the page, the
+ * live view and the turn go with it.
+ */
+let dropInto = null;
+let dropVeil = null;
+for (const type of ["dragenter", "dragover", "dragleave", "drop"]) {
+  window.addEventListener(type, (e) => {
+    if (!dropInto?.el.isConnected || !e.dataTransfer?.types.includes("Files")) return;
+    e.preventDefault();
+    const dialog = document.querySelector(".modal");
+    const ready = !dialog || dialog.contains(dropInto.el);
+    if (!ready) e.dataTransfer.dropEffect = "none";
+    const over = ready && type !== "drop" && !(type === "dragleave" && !e.relatedTarget);
+    dropVeil ??= h("div", { class: "drop-veil", "aria-hidden": "true" }, h("p"));
+    dropVeil.firstChild.textContent = dropInto.label;
+    if (!over) dropVeil.remove();
+    else if (!dropVeil.isConnected) document.body.append(dropVeil);
+    const files = ready && type === "drop" ? droppedFiles(e.dataTransfer) : [];
+    if (files.length) dropInto.take(files);
+  });
+}
+
+/** Give an element these children, and the keyboard back to the control that had it. */
+function swapChildren(el, kids) {
+  if (kids.length === el.childNodes.length && kids.every((kid, i) => kid === el.childNodes[i])) return;
+  const key = el.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  el.replaceChildren(...kids);
+  if (key && !el.contains(document.activeElement)) el.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+}
+
+/** A day is only worth saying when it is not today. */
+function untilWhen(iso) {
+  const at = new Date(iso);
+  const time = { hour: "2-digit", minute: "2-digit" };
+  return at.toDateString() === new Date().toDateString()
+    ? at.toLocaleTimeString([], time)
+    : at.toLocaleString([], { month: "short", day: "numeric", ...time });
+}
+
+const FILES_SHOWN = 50;
+const FILES_POLL_MS = 5_000;
+
+/**
+ * A browser's files: what its pages downloaded, and what people and agents put there. On a linked
+ * browser, what was sent to that computer and what its owner sent back.
+ */
+function filesPanel(b, { human, onCount, show }) {
+  const linked = b.kind === "linked";
+  const gone = linked && !b.link;
+  const picker = h("input", { type: "file", multiple: true, onChange: () => { addFiles(b, picker.files); picker.value = ""; } });
+  const add = gone ? null : h("button", { class: "btn sm", type: "button", onClick: () => picker.click() }, linked ? "Send files…" : "Add files…");
+  const list = h("div", { class: "settings files" });
+  const host = h("div", {});
+  const loading = h("div", { role: "status", class: "data-notice sub" }, "Loading files…");
+  const failure = h("p", {});
+  const failed = h("div", { role: "alert", class: "data-notice err" }, failure,
+    h("button", { class: "btn", type: "button", "data-key": "retry", onClick: () => void load() }, "Retry"));
+  const empty = h("div", { class: "panel" }, h("div", { class: "panel-b empty-panel" },
+    h("p", {}, "No files yet."),
+    h("p", { class: "sub" }, linked
+      ? "What you or an agent send, and what its owner sends back from the extension, is listed here for a week."
+      : "Press Add files, or drop some anywhere on this page.")));
+  const rest = h("button", { class: "btn sm", type: "button", "data-key": "rest", onClick: () => { everything = true; paint(); } });
+  const older = h("span", {});
+  const foot = h("div", { class: "row files-foot sub" }, rest, older);
+  const rows = new Map();
+  let everything = false;
+  let problem = "";
+  let busy = null;
+  let again = false;
+
+  const row = (f) => {
+    const said = JSON.stringify(f);
+    let kept = rows.get(f.id);
+    if (kept?.said !== said) rows.set(f.id, kept = { said, ...fileRow(b, f) });
+    kept.tick();
+    return kept.el;
+  };
+
+  const paint = () => {
+    const seen = filesSeen.get(b.id);
+    const files = seen?.files || [];
+    const more = seen?.more || 0;
+    const shown = everything ? files : files.slice(0, FILES_SHOWN);
+    // A dialog that is waiting on its own uploads shows them itself.
+    const sending = uploads.filter((u) => u.b.id === b.id && !u.quiet);
+    onCount(files.length + more);
+    swapChildren(list, [...sending.map(uploadRow), ...shown.map(row)]);
+    for (const id of rows.keys()) if (!shown.some((f) => f.id === id)) rows.delete(id);
+    failure.textContent = `The files could not be read. ${problem}`;
+    rest.hidden = shown.length === files.length;
+    rest.textContent = `Show all ${files.length}`;
+    older.textContent = more ? `${more} older ${more === 1 ? "file is" : "files are"} not listed.` : "";
+    swapChildren(host, [
+      problem ? failed : null,
+      list.children.length ? list : seen ? empty : problem ? null : loading,
+      rest.hidden && !more ? null : foot,
+    ].filter(Boolean));
+  };
+
+  const read = async () => {
+    const before = filesSeen.get(b.id);
+    try {
+      const now = await api(`/api/v1/browsers/${b.id}/files`);
+      filesSeen.set(b.id, { ...now, readAt: Date.now() });
+      problem = "";
+      // The live view cannot show Chrome's own word that a download has landed, so the person who
+      // started it is told here.
+      const had = new Set(before?.files.map((f) => f.id));
+      const fresh = before && Date.now() - before.readAt < 3 * FILES_POLL_MS;
+      const landed = human && fresh && !visible() ? now.files.filter((f) => f.from.type === "page" && !f.partial && !had.has(f.id)) : [];
+      if (landed.length) {
+        toast(landed.length === 1 ? `${landed[0].name} downloaded` : `${landed.length} files downloaded`,
+          { detail: "To this browser's files, not to your computer yet.", action: { label: "Show", run: show } });
+      }
+    } catch (e) {
+      problem = sentence(e.message);
+    }
+    paint();
+  };
+
+  /** One at a time, and once more when something changed while it was asking. */
+  const load = () => {
+    if (busy) { again = true; return busy; }
+    busy = (async () => {
+      do { again = false; await read(); } while (again);
+    })().finally(() => { busy = null; });
+    return busy;
+  };
+
+  // No heading: the tab above already says Files.
+  const computer = b.link?.deviceName || "that computer";
+  const el = h("div", { class: "dsections" }, h("section", { class: "dsec", "aria-label": "Files" },
+    h("div", { class: "sec-h files-h" }, h("p", { class: "sub" }, gone ? "This browser's link was revoked, so files cannot reach it."
+      : !linked ? "Downloads land here. Add a file, and you or an agent can attach it to a page."
+      : b.link.takesFiles === false ? h("span", { class: "warn" }, `Tallylamp Link on ${computer} is too old to show files. What you send waits until it is updated.`)
+      : `Files you send wait in Tallylamp Link on ${computer} until they are saved there, for up to a week.`), add),
+    host));
+  const visible = () => el.isConnected && !el.hidden && !document.hidden;
+
+  const pane = {
+    id: b.id, el, load, paint, visible,
+    /** Called once the page is up: nothing here can tell whether it is still open before that. */
+    start() {
+      filesPane = pane;
+      if (!gone) dropInto = { el, label: linked ? `Drop to send to ${b.name}` : `Drop to add to ${b.name}`, take: (files) => { addFiles(b, files); show(); } };
+      paint();
+      const tick = async () => {
+        if (!el.isConnected) return;
+        if (!document.hidden) await load();
+        setTimeout(tick, FILES_POLL_MS);
+      };
+      void tick();
+    },
+    /** Somewhere for the keyboard when the row it was on has been rebuilt, or has gone. */
+    focus(key) {
+      if (document.activeElement === document.body) (el.querySelector(`[data-key="${CSS.escape(key || "")}"]`) || add)?.focus();
+    },
+  };
+  return pane;
+}
+
+function fileRow(b, f) {
+  const at = `/api/v1/browsers/${b.id}/files/${encodeURIComponent(f.id)}`;
+  const when = h("span", { title: new Date(f.at).toLocaleString() });
+  // Chrome gives a download a number until it knows its name.
+  const nameless = f.partial && /^Unconfirmed \d+$/.test(f.name);
+  const name = !nameless ? f.name : f.partial === "downloading" ? "Download in progress" : "Unfinished download";
+  const size = sizeText(f.size);
+  const facts = f.partial === "downloading" ? [`${size} so far`]
+    : f.partial ? [`${size}. It stopped before the end, or Chrome is asking whether to keep it. Full browser shows the question.`]
+    : [size,
+        f.delivery ? { waiting: "Waiting to be saved", saved: "Saved", dismissed: "Dismissed" }[f.delivery] : null,
+        f.from.type === "page" ? "From a page" : f.from.type === "admin" ? "From the dashboard" : `From ${f.from.name || (f.from.type === "agent" ? "an agent" : "its owner")}`,
+        when,
+        f.link ? `Link on until ${untilWhen(f.link.expiresAt)}` : null].filter(Boolean);
+  const el = h("div", { class: "setting file" },
+    h("div", { class: "setting-text" },
+      h("div", { class: "setting-name" }, name),
+      h("div", { class: "sub" }, facts.flatMap((fact, i) => (i ? [" · ", fact] : [fact])))),
+    f.partial ? null : h("a", { class: "btn", href: `${at}/content`, download: "", "aria-label": `Download ${f.name}`, "data-key": `get ${f.id}` },
+      icon(ICON_DOWNLOAD), h("span", {}, "Download")),
+    f.partial ? null : h("button", { class: "btn", type: "button", "aria-label": `Get link to ${f.name}`, "data-key": `link ${f.id}`, onClick: () => linkDialog(b, f) },
+      icon(ICON_LINK), h("span", {}, "Get link")),
+    f.partial === "downloading" ? null : h("button", { class: "btn icon-only quiet", type: "button", title: "Delete", "aria-label": `Delete ${f.name}`, "data-key": `delete ${f.id}`, onClick: () => void deleteFile(b, f) },
+      icon(ICON_TRASH)));
+  return { el, tick() { when.textContent = ago(f.at); } };
+}
+
+/** One file on its way. Updated in place: it moves many times a second. */
+function uploadRow(up) {
+  if (up.el) { up.paint(); return up.el; }
+  const size = sizeText(up.file.size);
+  const sub = h("div", { class: "sub" });
+  const error = h("div", { class: "err", role: "alert" });
+  const fill = h("i");
+  const bar = h("div", { class: "file-bar", role: "progressbar", "aria-label": `Sending ${up.file.name}`, "aria-valuemin": "0", "aria-valuemax": "100" }, fill);
+  const retry = h("button", { class: "btn words", type: "button", onClick: () => { queueUpload(up); startUploads(); end.focus(); } }, "Try again");
+  const end = h("button", { class: "btn icon-only quiet", type: "button", onClick: () => {
+    const dialog = up.el.closest(".modal-box");
+    endUpload(up, "ended");
+    if (dialog) dialog.querySelector("button")?.focus();
+    else filesPane?.focus();
+  } }, icon(ICON_CLOSE));
+  up.paint = () => {
+    const failed = up.state === "failed";
+    const sent = up.state === "sent";
+    const percent = Math.floor(up.share * 100);
+    sub.textContent = failed ? "" : sent ? `${size} · Sent` : up.state === "queued" ? `${size} · Waiting its turn` : percent < 100 ? `${percent}% of ${size}` : `${size} · Finishing…`;
+    if (error.textContent !== up.error) error.textContent = up.error;
+    bar.hidden = failed || sent;
+    end.hidden = sent;
+    bar.setAttribute("aria-valuenow", String(percent));
+    fill.style.transform = `scaleX(${up.share})`;
+    retry.hidden = !failed || up.unreadable;
+    end.setAttribute("aria-label", failed ? `Dismiss ${up.file.name}` : `Cancel sending ${up.file.name}`);
+  };
+  up.el = h("div", { class: "setting file" },
+    h("div", { class: "setting-text" }, h("div", { class: "setting-name" }, up.file.name), sub, error), retry, end, bar);
+  up.paint();
+  return up.el;
+}
+
+async function deleteFile(b, f) {
+  const body = f.partial ? "What arrived of it is deleted."
+    : f.from.type === "computer" ? "It is deleted here. The original stays on that computer."
+    : f.delivery === "waiting" ? "It has not been saved on that computer yet, and then it cannot be."
+    : f.delivery ? "It is deleted here. A copy saved on that computer stays there."
+    : "It is deleted from this browser for good.";
+  if (!(await confirmDialog({ title: `Delete ${f.partial ? "this unfinished download" : f.name}?`, action: "Delete", danger: true,
+    body: f.link ? `${body} Its link stops working.` : body }))) return;
+  await act(() => api(`/api/v1/browsers/${b.id}/files/${encodeURIComponent(f.id)}`, { method: "DELETE" }));
+  await filesPane?.load();
+  filesPane?.focus();
+}
+
+const LINK_LASTS = [[1, "1 hour"], [24, "1 day"], [168, "1 week"], [720, "30 days"]];
+
+/**
+ * A link that downloads one file, for somebody with no account here. Opening this makes the link
+ * and copies it, which is all that most people come for; the rest is how long it lasts.
+ */
+function linkDialog(b, f) {
+  const at = `/api/v1/browsers/${b.id}/files/${encodeURIComponent(f.id)}/link`;
+  const field = h("input", { class: "mono", readonly: true, "aria-label": "Link", value: f.link?.url || "", placeholder: "Making the link…", onFocus: () => field.select() });
+  const copied = h("span", {}, "Copy");
+  const copy = h("button", { class: "btn primary", type: "button", disabled: true, onClick: () => void toClipboard(true) }, icon(ICON_COPY), copied);
+  const until = h("p", { class: "sub", role: "status" });
+  const problem = h("p", { class: "err", role: "alert" });
+  const off = h("button", { class: "btn danger", type: "button", disabled: true }, "Turn off link");
+  const lasts = h("div", {});
+  let link = f.link;
+  let hours = link ? null : 24;
+  let timer = 0;
+
+  const toClipboard = async (asked) => {
+    try {
+      await navigator.clipboard.writeText(link.url);
+      copied.textContent = "Copied";
+      clearTimeout(timer);
+      timer = setTimeout(() => { copied.textContent = "Copy"; }, 2_500);
+    } catch {
+      // Copying by itself is a favour a browser may refuse. Asked for, it says what to do instead.
+      if (asked) { field.focus(); problem.textContent = "This browser would not copy it. The link is selected, so copy it by hand."; }
+    }
+  };
+  const show = () => {
+    field.value = link.url;
+    copy.disabled = off.disabled = false;
+    const times = link.opened === 1 ? "once" : link.opened === 2 ? "twice" : `${link.opened} times`;
+    until.textContent = `Works until ${untilWhen(link.expiresAt)}. ${link.opened ? `Downloaded ${times}, last ${ago(link.lastOpenedAt)}.` : "Not downloaded yet."}`;
+  };
+  const make = async (next) => {
+    problem.textContent = "";
+    try {
+      link = (await api(at, { method: "POST", body: { hours: next } })).link;
+      hours = next;
+      show();
+      void filesPane?.load();
+      return true;
+    } catch (e) {
+      problem.textContent = link ? `It lasts as long as before. ${sentence(e.message)}` : `There is no link yet. ${sentence(e.message)}`;
+      pickLasts();
+      if (!link) field.placeholder = "";
+      return false;
+    }
+  };
+
+  const pickLasts = () => lasts.replaceChildren(segmented("How long the link lasts", LINK_LASTS, hours, (next) => void make(next)));
+  pickLasts();
+
+  openModal(`Link to ${f.name}`, (close) => {
+    off.addEventListener("click", async () => {
+      problem.textContent = "";
+      try {
+        await api(at, { method: "DELETE" });
+        close();
+        toast("Link turned off", { detail: `${f.name} can no longer be downloaded with it.` });
+        void filesPane?.load();
+      } catch (e) {
+        problem.textContent = `The link is still on. ${sentence(e.message)}`;
+      }
+    });
+    return [
+      h("h2", {}, `Link to ${f.name}`),
+      h("p", { class: "sub" }, "Anyone with this link can download the file, without signing in."),
+      h("div", { class: "link-row" }, field, copy),
+      h("div", { class: "link-lasts" }, h("span", { class: "sub" }, "Lasts"), lasts),
+      until, problem,
+      h("div", { class: "row modal-foot" }, h("button", { class: "btn", type: "button", onClick: () => close() }, "Done"), off),
+    ];
+  }, () => { clearTimeout(timer); filesPane?.focus(`link ${f.id}`); });
+  void (async () => {
+    if (link) show();
+    else if (!(await make(24))) return;
+    copy.focus();
+    await toClipboard(false);
+  })();
+}
+
+const PICKER_TYPES = {
+  "image/*": ["images", /\.(png|jpe?g|gif|webp|avif|svg|heic|bmp|tiff?)$/i],
+  "video/*": ["videos", /\.(mp4|m4v|mov|webm|mkv|avi)$/i],
+  "audio/*": ["audio", /\.(mp3|m4a|aac|wav|ogg|flac)$/i],
+  "image/jpeg": [".jpg", /\.jpe?g$/i],
+  "image/png": [".png"], "image/gif": [".gif"], "image/webp": [".webp"],
+  "application/pdf": [".pdf"], "application/zip": [".zip"], "text/plain": [".txt"], "text/csv": [".csv"],
+};
+
+/**
+ * What a page's file picker takes: in words, and as a check on a name. A page may name a type
+ * this does not know, and then it says nothing and lets everything through: the page decides.
+ */
+function pickerTakes(accept) {
+  const wanted = accept.split(",").map((type) => type.trim().toLowerCase()).filter(Boolean)
+    .map((type) => (/^\.[a-z0-9]+$/.test(type) ? [type] : PICKER_TYPES[type]));
+  if (!wanted.length || wanted.includes(undefined)) return { words: "", fits: () => true };
+  const words = [...new Set(wanted.map(([word]) => word))];
+  return {
+    words: words.length > 6 ? "" : `It takes ${new Intl.ListFormat("en").format(words)}.`,
+    fits: (name) => wanted.some(([word, like]) => (like ? like.test(name) : name.toLowerCase().endsWith(word))),
+  };
+}
+
+/**
+ * A page in the live view has opened its file picker. The one Chrome would show is on the machine
+ * Chrome runs on, where nobody can see it, so the choice is made here: something from this
+ * computer, which goes into the browser's files first, or something already in them.
+ *
+ * `answer` gets the names, none of them for "cancelled". `gone()` is for when the page can no
+ * longer be answered.
+ */
+function fileChooser(b, ask, answer) {
+  const title = ask.multiple ? "This page is asking for files" : "This page is asking for a file";
+  const picker = h("input", { type: "file", accept: ask.accept || false, multiple: ask.multiple, onChange: () => void take(picker.files) });
+  const body = h("div", {});
+  const problem = h("p", { class: "err", role: "alert" });
+  const takes = pickerTakes(ask.accept || "");
+  const ticked = new Set();
+  let sending = [];
+  let answered = false;
+
+  const done = (names) => { answered = true; answer(names); dialog.close(); };
+
+  const choose = () => {
+    const mine = h("button", { class: "btn primary", type: "button", onClick: () => picker.click() }, "Choose from this computer");
+    const use = h("button", { class: "btn primary", type: "button", hidden: true, onClick: () => done([...ticked]) });
+    const tick = (id, on) => {
+      if (on) ticked.add(id); else ticked.delete(id);
+      use.hidden = !ticked.size;
+      use.textContent = `Use ${ticked.size} ${ticked.size === 1 ? "file" : "files"}`;
+      mine.classList.toggle("primary", !ticked.size);
+    };
+    const files = (filesSeen.get(b.id)?.files || []).filter((f) => !f.partial && takes.fits(f.name));
+    const about = (f) => [h("span", { class: "setting-name" }, f.name), h("span", { class: "sub" }, `${sizeText(f.size)} · ${ago(f.at)}`)];
+    ticked.clear();
+    body.replaceChildren(...[
+      takes.words ? h("p", { class: "sub" }, takes.words) : null,
+      problem,
+      h("div", { class: "row picks-do" }, mine, use),
+      files.length ? h("h3", { class: "picks-h" }, ask.multiple ? "Or some of this browser's files" : "Or one of this browser's files") : null,
+      files.length ? h("div", { class: "picks" }, ...files.map((f) => (ask.multiple
+        ? h("label", { class: "pick" }, h("input", { type: "checkbox", onChange: (e) => tick(f.id, e.currentTarget.checked) }), h("span", { class: "pick-t" }, about(f)))
+        : h("button", { class: "pick", type: "button", onClick: () => done([f.id]) }, h("span", { class: "pick-t" }, about(f)))))) : null,
+    ].filter(Boolean));
+    return mine;
+  };
+
+  const take = async (picked) => {
+    problem.textContent = "";
+    const more = addFiles(b, [...picked].slice(0, ask.multiple ? undefined : 1), true);
+    picker.value = "";
+    if (!more.length) return;
+    // A drop works while others are on their way. They go together, unless the page takes only one.
+    if (!ask.multiple) for (const up of sending) endUpload(up, "ended");
+    sending = [...(ask.multiple ? sending : []), ...more];
+    body.replaceChildren(h("div", { class: "settings files" }, ...sending.map(uploadRow)),
+      h("p", { class: "sub", role: "status" }, `The page gets ${sending.length === 1 ? "it" : "them"} as soon as ${sending.length === 1 ? "it is" : "they are all"} here. ${sending.length === 1 ? "It stays" : "They stay"} in ${b.name}'s files.`));
+    const batch = sending;
+    // More than once around when one that failed is tried again before the last has arrived.
+    do await Promise.all(batch.map((up) => up.settled));
+    while (batch.some((up) => up.state === "queued" || up.state === "sending"));
+    if (answered || batch !== sending) return;
+    const failed = batch.filter((up) => up.state === "failed");
+    const sent = batch.filter((up) => up.state === "sent");
+    sending = [];
+    for (const up of failed) endUpload(up, "ended");
+    if (!failed.length && sent.length) return done(sent.map((up) => up.name));
+    if (failed.length) problem.textContent = failed.map((up) => `${up.file.name} was not sent. ${up.error}`).join(" ");
+    await filesPane?.load();
+    if (!answered) choose().focus();
+  };
+
+  const before = dropInto;
+  const dialog = openModal(title, (close) => [
+    h("h2", {}, title), body,
+    h("div", { class: "row modal-foot" }, h("button", { class: "btn", type: "button", onClick: () => close() }, "Cancel")),
+  ], () => {
+    dropInto = before;
+    if (answered) return;
+    answered = true;
+    for (const up of sending.filter((u) => u.state !== "sent")) endUpload(up, "ended");
+    answer([]);
+  });
+  dropInto = { el: dialog.box, label: "Drop to use it in the page", take };
+  choose().focus();
+  // What the list says may be seconds old, and the file wanted is often the one that just landed.
+  const shown = () => JSON.stringify(filesSeen.get(b.id)?.files.map((f) => f.id));
+  const was = shown();
+  void filesPane?.load().then(() => {
+    if (answered || sending.length || ticked.size || shown() === was) return;
+    const held = body.contains(document.activeElement);
+    const first = choose();
+    if (held) first.focus();
+  });
+  return {
+    close: () => dialog.close(),
+    gone() {
+      if (answered) return;
+      // What is on its way still arrives: it is only the page that stopped waiting.
+      for (const up of sending) up.quiet = false;
+      answered = true;
+      dialog.close();
+      toast("The page stopped waiting for a file", { detail: "The live view had to reconnect. Click the page's upload button again. What you sent is in this browser's files.", ms: 10_000 });
+    },
+  };
+}
+
 function siteAccessSection(b) {
   const sites = b.signedInSites || [];
   return h("div", { class: "site-access" },
@@ -3152,11 +3685,17 @@ async function browserView(id, seq, pending) {
     connection.refresh();
   };
   const loans = b.lentTo || [];
+  const files = filesPanel(b, {
+    human,
+    onCount: (n) => tabs?.setCount("files", n),
+    show: () => tabs?.select("files"),
+  });
   const panels = {
     // Full browser streams a whole 2560-wide desktop into this box and letterboxes it to fit,
     // so Chrome's own toolbar and tab strip are drawn at whatever fraction of their real size
     // the stage leaves them. Give that view the rail's width and let the facts sit below it.
     live: h("div", {}, controlBanner, h("div", { class: surface === "desktop" ? "detail desktop" : "detail" }, stagewrap, rail)),
+    files: files.el,
     settings: h("div", { class: "dsections" }, linked
       ? linkedSettingsSections(b)
       : [pageSection("Connection", "A browser has one route to the web", connection), settingsRest]),
@@ -3181,6 +3720,7 @@ async function browserView(id, seq, pending) {
   }
   tabs = tabBar("Browser sections", [
     ["live", "Live"],
+    ["files", "Files"],
     ["settings", "Settings"],
     ["access", "Access", linked ? 0 : loans.length],
     ["activity", "Activity", (data.activity || []).length],
@@ -3258,6 +3798,7 @@ async function browserView(id, seq, pending) {
     ...Object.values(panels),
   ]);
   detailMetadataRefresh();
+  files.start();
   if (!linked) void loadGuests();
   if (b.status !== "running") {
     // It said "stopped" over a browser that was starting. No Start button of its own: the
@@ -3277,8 +3818,15 @@ async function browserView(id, seq, pending) {
         : "Browser stopped. This temporary profile may be deleted when idle. Save it as a profile to keep a reusable copy.")));
     return;
   }
+  let choosing = null;
   void connectViewer(id, human ? "control" : "watch", img, b.control?.leaseToken, status, {
     surface,
+    onChooser: (ask) => {
+      choosing?.close();
+      choosing = fileChooser(b, ask, (names) => viewer?.chooseFiles(ask.id, names));
+    },
+    // Left, or handed back: there is nothing to explain. A connection that dropped needs a word.
+    onChooserGone: (dropped) => (dropped ? choosing?.gone() : choosing?.close()),
     onActiveTab: (tab) => { b.url = tab?.url || ""; b.title = tab?.title || ""; },
     stage,
     panelId,
@@ -3745,6 +4293,10 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
         notify(String(msg.message || ""));
         return;
       }
+      if (msg.type === "chooser") {
+        ui?.onChooser?.(msg);
+        return;
+      }
       if (msg.type === "cursor") {
         // Without this the pointer stays an arrow over every link, and a click that lands
         // nowhere is indistinguishable from a click that landed on the wrong pixel.
@@ -3784,6 +4336,7 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
     ws.addEventListener("close", (ev) => {
       clearInterval(beat);
       if (stopped) return;
+      ui?.onChooserGone?.(true);
       if (ev.code === 1008) {
         if (!terminal) fail("Full browser is unavailable. Switch to Tab view or close the other full-browser viewer.", false);
         return;
@@ -3947,6 +4500,7 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
   viewer = {
     cancel(keepControl = false) {
       stopped = true;
+      ui?.onChooserGone?.(false);
       document.removeEventListener("visibilitychange", onVisible);
       clearTimeout(retry);
       clearTimeout(unstick);
@@ -3963,6 +4517,8 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
       try { ws && ws.close(keepControl ? 4000 : 1000, keepControl ? "switching view" : "navigated away"); } catch { /* already gone */ }
     },
     openExtensions() { sendJson({ type: "extensions" }); },
+    /** What to give the page that asked with this id. No names is its picker being cancelled. */
+    chooseFiles(asked, names) { sendJson({ type: "chooseFiles", id: asked, files: names }); },
     fitBrowser() { sendJson({ type: "fitBrowser" }); },
     /** Send one key to the remote page that the stage itself reserves. */
     sendKey(key, code) {
@@ -4460,6 +5016,7 @@ async function gatewaysView() {
 const SETTINGS_SECTIONS = [
   ["preferences", "Preferences", ICON_SLIDERS],
   ["security", "Security", ICON_SHIELD],
+  ["files", "Files", ICON_FOLDER],
   ["instance", "Instance", ICON_SERVER],
   ["account", "Account", ICON_USER],
 ];
@@ -4478,7 +5035,7 @@ async function settingsView() {
   if (location.pathname !== shown && location.pathname !== "/settings/preferences") history.replaceState({}, "", shown);
   const label = SETTINGS_SECTIONS.find(([id]) => id === section)[1];
   document.title = `${label} · Settings · Tallylamp`;
-  const body = { preferences: preferencesSection, security: securitySection, instance: instanceSection, account: accountSection }[section]();
+  const body = { preferences: preferencesSection, security: securitySection, files: filesSection, instance: instanceSection, account: accountSection }[section]();
   layout([
     h("div", { class: "top" },
       h("div", {},
@@ -4625,6 +5182,121 @@ function accountSection() {
     settingRow("Signed in as Administrator", "With the administrator secret. Signing out ends this dashboard session only.",
       h("button", { class: "btn", type: "button", onClick: logout }, "Log out")),
     settingRow("Administrator secret", "Set by ADMIN_SECRET on the service. Changing it signs out every dashboard session and disconnects OAuth connectors and linked browsers. Agent tokens keep working.", null)));
+}
+
+/** Somewhere else to keep shared files: what it is called here, and what connecting one asks for. */
+const STORAGE_KINDS = [
+  {
+    kind: "bucket", name: "A bucket", button: "Connect bucket…", title: "Connect a bucket",
+    about: "Cloudflare R2, a Railway bucket, or anything else that speaks S3. Downloads come from it and not from this host.",
+    fields: [
+      { name: "endpoint", label: "S3 address", placeholder: "https://ACCOUNT_ID.r2.cloudflarestorage.com", required: true, maxLength: 400,
+        hint: "Cloudflare calls it S3 API, Railway calls it the endpoint." },
+      { name: "name", label: "Bucket name", maxLength: 80, hint: "Leave it empty if the address ends with it." },
+      { name: "accessKeyId", label: "Access key ID", required: true, maxLength: 400 },
+      { name: "secretAccessKey", label: "Secret access key", type: "password", required: true, maxLength: 400,
+        hint: "The key has to be able to read, write and delete objects in this bucket. It is kept on this instance and not shown again." },
+    ],
+  },
+  {
+    kind: "transfer.sh", name: "A transfer.sh server", button: "Connect server…", title: "Connect a transfer.sh server",
+    about: "One you host yourself. Downloads come from it and count as its traffic.",
+    fields: [
+      { name: "url", label: "Address", placeholder: "https://files.example.com", required: true, maxLength: 400 },
+      { name: "user", label: "User name", maxLength: 200, hint: "Leave both empty if it takes files from anyone." },
+      { name: "password", label: "Password", type: "password", maxLength: 400, hint: "It is kept on this instance and not shown again." },
+    ],
+  },
+];
+const FILES_GUIDE = "https://github.com/nxfi777/tallylamp/blob/main/docs/files.md";
+/** What lets a web page send a file to a bucket. Every upload address is signed, so the origin adds nothing. */
+const BUCKET_CORS = JSON.stringify([{ AllowedOrigins: ["*"], AllowedMethods: ["PUT"], AllowedHeaders: ["content-type"], MaxAgeSeconds: 3600 }], null, 2);
+
+/** Asked from here, since whoever opens a link is outside the host too. An answer of any kind will do. */
+const opensFromHere = (url) => fetch(url, { mode: "no-cors", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(10_000) }).then(() => true, () => false);
+/** The type is one a browser asks the bucket about first, as it will for most files. */
+const takesUploadsFromPages = (url) => fetch(url, { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: new Blob([]), signal: AbortSignal.timeout(10_000) }).then((res) => res.ok, () => false);
+
+function filesSection() {
+  const host = h("div", {});
+  void paintStorage(host);
+  return [pageSection("Where links download from", null, host)];
+}
+
+async function paintStorage(host, answer) {
+  if (!answer) {
+    host.replaceChildren(h("div", { role: "status", class: "data-notice sub" }, "Loading file storage…"));
+    try {
+      answer = await api("/api/v1/storage");
+    } catch (e) {
+      host.replaceChildren(h("div", { role: "alert", class: "data-notice err" }, h("p", {}, `File storage could not be read. ${sentence(e.message)}`),
+        h("button", { class: "btn", type: "button", onClick: () => void paintStorage(host) }, "Retry")));
+      return;
+    }
+  }
+  const { storage: s, probe } = answer;
+  if (!s) {
+    host.replaceChildren(
+      h("div", { class: "settings" },
+        settingRow("This instance", "Every download leaves from here, and your host may charge for that. Connect one of these to have them leave from there.", h("span", { class: "tag" }, "In use")),
+        ...STORAGE_KINDS.map((k) => settingRow(k.name, k.about, h("button", { class: "btn", type: "button", onClick: () => void connectStorageUi(host, k) }, k.button)))));
+    return;
+  }
+  const bucket = s.kind === "bucket";
+  const uploads = h("div", { class: "sub" }, "Checking whether web pages may upload to it…");
+  const rule = h("button", { class: "btn", type: "button", hidden: true, onClick: () => void copyValue(BUCKET_CORS, "Rule") }, "Copy rule");
+  const check = h("button", { class: "btn", type: "button", onClick: async () => {
+    const hold = holdButton(check, "Checking…");
+    await act(async () => { await paintStorage(host, await api("/api/v1/storage/check", { method: "POST" })); });
+    if (check.isConnected) hold.release();
+  } }, "Check again");
+  host.replaceChildren(
+    h("div", { class: "settings" },
+      settingRow(bucket ? s.name : s.host,
+        s.working
+          ? `${bucket ? `Bucket at ${s.host}` : "transfer.sh server"}. The first download of a link puts a copy there, and the copy goes when the link ends.`
+          : h("span", { class: "err" }, `${s.error || "It does not answer."} Links download from this instance until it works.`),
+        h("div", { class: "row" },
+          s.working ? null : check,
+          s.source === "environment" ? h("span", { class: "tag", title: "Change the TALLYLAMP_S3_ variables on the service" }, "Set by environment")
+            : h("button", { class: "btn", type: "button", onClick: () => void disconnectStorageUi(host, s) }, "Disconnect"))),
+      bucket && s.working ? h("div", { class: "setting" },
+        h("div", { class: "setting-text" }, h("div", { class: "setting-name" }, "Files for linked browsers"), uploads), rule) : null));
+  if (!bucket || !s.working || !probe?.upload) return;
+  const direct = await takesUploadsFromPages(probe.upload);
+  uploads.textContent = direct
+    ? "They go straight to the bucket and never pass through this instance."
+    : "They pass through this instance, because the bucket takes no uploads from web pages. Add this rule to its CORS policy and they go straight to the bucket.";
+  rule.hidden = direct;
+}
+
+async function connectStorageUi(host, kind) {
+  let made = null;
+  const answers = await askFor(kind.title, kind.fields, "Connect", async (values) => {
+    made = null;
+    const now = await api("/api/v1/storage", { method: "PUT", body: { kind: kind.kind, ...values } });
+    // Tallylamp can use an address that only exists inside its host's network, and links to it would be dead.
+    if (!(await opensFromHere(now.probe.reach))) {
+      await api("/api/v1/storage", { method: "DELETE" });
+      throw new Error(`Tallylamp can use ${now.storage.host}, but this computer cannot reach it, so its links would not open. Use the address it has on the internet.`);
+    }
+    made = now;
+  }, { description: ["It is tried out before anything is saved. ", h("a", { href: FILES_GUIDE, target: "_blank", rel: "noreferrer" }, "Where to find these")] });
+  if (!answers || !made) return;
+  toast(`${kind.kind === "bucket" ? made.storage.name : made.storage.host} connected`, { detail: "New links download from there." });
+  await paintStorage(host, made);
+}
+
+async function disconnectStorageUi(host, s) {
+  const name = s.name || s.host;
+  if (!(await confirmDialog({ title: `Disconnect ${name}?`, action: "Disconnect", danger: true,
+    body: ["Links keep working and download from this instance again.",
+      s.kind === "bucket" ? "Files that are waiting there for linked browsers, or came from them, are deleted." : null] }))) return;
+  await act(async () => {
+    const now = await api("/api/v1/storage", { method: "DELETE" });
+    toast(`${name} disconnected`, now.left ? { detail: `${now.left} ${now.left === 1 ? "file" : "files"} could not be deleted from it. ${s.kind === "bucket" ? "Look under tallylamp/ there." : "It removes them when it purges old files."}`, ms: 10_000 } : {});
+    await paintStorage(host, now);
+  });
 }
 
 async function addGatewayUi() {
@@ -5968,6 +6640,10 @@ function startEvents() {
         // A beat, not a change: nothing to refetch, only the "is working" lines to light.
         if (ev.type === "browser.agent_active") {
           markAgentBusy(ev.browserId, ev.payload);
+          return;
+        }
+        if (ev.type === "browser.files") {
+          if (filesPane?.id === ev.browserId && !document.hidden) void filesPane.load();
           return;
         }
         if (ev.type === "browser.moving") {

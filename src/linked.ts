@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { randomBytes, randomInt } from "node:crypto";
 import { WebSocketServer, type WebSocket } from "ws";
 import { getDb, nowIso } from "./db.js";
-import { Err } from "./errors.js";
+import { Err, errorBody } from "./errors.js";
 import { log } from "./log.js";
 import { hub } from "./events.js";
 import { audit } from "./audit.js";
@@ -274,6 +274,8 @@ export function linkView(browserId: string) {
     id: row.id,
     deviceName: row.device_name,
     online: Boolean(conn),
+    /** Whether its extension is new enough to show files sent to it. Null while it is away. */
+    takesFiles: conn ? conn.takesFiles : null,
     sharedTabs: conn ? [...conn.tabs().values()].map((t) => ({ url: t.info.url, title: t.info.title })) : [],
     connectedAt: row.connected_at,
     lastSeenAt: row.last_seen_at,
@@ -313,10 +315,15 @@ function parseTab(raw: unknown): LinkedTab | null {
   };
 }
 
-/** The extension's socket: request/reply one way, events the other. */
+/**
+ * The extension's socket: request/reply one way, events the other. The person can ask for a few
+ * things too, all about files (files.ts). Those come as `ask` and go back as `answer`, so the
+ * link's token stays good for this socket and nothing else.
+ */
 export class LinkConnection extends EventEmitter implements LinkPeer {
   product = "Chromium";
   userAgent = "";
+  takesFiles = false;
   ready = false;
   lastHeard = Date.now();
   private nextId = 0;
@@ -354,6 +361,11 @@ export class LinkConnection extends EventEmitter implements LinkPeer {
     });
   }
 
+  /** Tell the extension something. One too old to know about it is not told. */
+  push(event: "files" | "answer", data: Record<string, unknown>): void {
+    if (this.ready && this.takesFiles) this.ws.send(JSON.stringify({ event, ...data }));
+  }
+
   private onMessage(raw: string): void {
     let msg: Record<string, unknown>;
     try {
@@ -371,6 +383,7 @@ export class LinkConnection extends EventEmitter implements LinkPeer {
       }
       this.product = clip(msg.product, 80) || "Chromium";
       this.userAgent = clip(msg.userAgent, 300);
+      this.takesFiles = msg.files === true;
       for (const raw of Array.isArray(msg.tabs) ? msg.tabs.slice(0, 200) : []) {
         const tab = parseTab(raw);
         if (tab) this.shared.set(tab.tabId, tab);
@@ -387,6 +400,10 @@ export class LinkConnection extends EventEmitter implements LinkPeer {
       clearTimeout(p.timer);
       if (msg.error !== undefined) p.reject(new Error(clip(msg.error, 2000) || "the linked browser refused"));
       else p.resolve(msg.result);
+      return;
+    }
+    if (typeof msg.ask === "number" && typeof msg.method === "string") {
+      this.emit("ask", msg.ask, msg.method, msg.params && typeof msg.params === "object" ? msg.params : {});
       return;
     }
     switch (msg.event) {
@@ -480,6 +497,16 @@ export function attachLinkUpgrade(server: import("node:http").Server, browsers: 
         const changed = () => hub.emitEvent("browser.link.tabs", { tabs: conn.tabs().size }, browserId);
         conn.on("shared", changed);
         conn.on("unshared", changed);
+        conn.on("ask", (ask: number, method: string, params: Record<string, unknown>) => {
+          void (async () => {
+            rateLimit(`link-ask:${conn.link!.id}`, 60, 30);
+            return browsers.files.fromComputer(browserId, method, params);
+          })().then(
+            (result) => conn.push("answer", { ask, result }),
+            (e: unknown) => conn.push("answer", { ask, error: errorBody(e).error.message }),
+          );
+        });
+        conn.push("files", { waiting: browsers.files.waiting(browserId) });
       });
       conn.once("close", () => {
         const browserId = conn.link?.browser_id;

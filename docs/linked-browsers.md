@@ -55,6 +55,12 @@ These rules live in [`extension/guard.js`](../extension/guard.js) and are tested
 
 The agent can open new tabs once at least one tab is shared. Those tabs are shared from the start, marked "opened by agent" in the panel, and held to the same site limit as the tabs you shared.
 
+## Send files back and forth
+
+The agent cannot reach your disk, so files go through the panel. Press **Send a file to your agent**, or drop files on the panel, and your server gets only those. A file an agent or the dashboard sends you appears under **Sent to you** until you save or dismiss it, for up to a week, and the toolbar icon counts them in green while no tab is shared.
+
+An agent can attach a file that was sent to you to a page in a shared tab, such as a CV to an application form. It cannot attach anything that is only on your computer. The browser's **Files** tab in the dashboard lists what went each way. See [files](files.md#linked-browsers).
+
 ## What is different from a managed browser
 
 Tallylamp did not launch a linked browser and does not hold its profile, so anything that depends on either is refused with an error that says why:
@@ -77,7 +83,9 @@ Watching it from the dashboard works like any other browser. The live view shows
 
 ## How it works
 
-The extension dials out to `wss://<server>/api/v1/links/connect` and sends its token in the first message, so the token never appears in a URL or an access log. That socket carries six calls from the server (`cdp`, `tabs.create`, `tabs.close`, `tabs.activate`, `window.get`, `unshare.all`) and tab and debugger events back.
+The extension dials out to `wss://<server>/api/v1/links/connect` and sends its token in the first message, so the token never appears in a URL or an access log. That socket carries six calls from the server (`cdp`, `tabs.create`, `tabs.close`, `tabs.activate`, `window.get`, `unshare.all`) and tab and debugger events back. For files, the server says which are waiting, and the extension asks where to send one (`files.send`) or fetch one (`files.save`) and reports one dismissed (`files.dismiss`). The bytes never go over the socket: they use an address made for that one file, on the server or in its bucket.
+
+`upload_file` cannot hand a linked browser a path, because the file is not on that computer and the extension refuses `DOM.setFileInputFiles`. The shim reads the file here, passes its contents to the page as script over the shared tab's debugger, and sets the input's files from that.
 
 On the server, `src/linked-cdp.ts` opens a loopback CDP endpoint for each linked browser that is online. The chrome-devtools-mcp bridge, the viewer and the thumbnailer all connect to it the way they connect to a container's Chrome. It invents the browser-level half of the protocol that `chrome.debugger` does not have. Puppeteer attaches to `tab` targets and then to the page beneath each one, so every shared tab gets a synthetic tab target wrapped round its real page target. Each client gets its own session id on top of one shared debugger attachment. A tab is announced only after the extension has attached to it, because Puppeteer's `connect()` waits on every target it is told about.
 
@@ -111,7 +119,7 @@ Load the `extension` folder of this repo instead of the release zip, and press t
 
 `npm test` covers pairing, the socket, the shim and the guard rules. One of those tests runs the real chrome-devtools-mcp binary against the shim with a scripted extension on the other side.
 
-`node scripts/linked-e2e.mjs` goes further. It loads the real extension into a real headless Chrome, pairs it with a local server, shares a tab and drives it over MCP: snapshot, click, script, screenshot, navigation, the site limit, a new tab, and Stop. It needs Chrome installed, so it is not part of `npm test`. Run it after changing anything under `extension/` or `src/linked*.ts`. The first time it ran, it found that Chrome lets an extension debug its own pages. The extension's own page had just been shared with the agent, along with everything the extension itself is allowed to do. The worker now refuses anything that is not an ordinary web page.
+`node scripts/linked-e2e.mjs` goes further. It loads the real extension into a real headless Chrome, pairs it with a local server, shares a tab and drives it over MCP: snapshot, click, script, screenshot, navigation, files both ways, the site limit, a new tab, and Stop. It needs Chrome installed, so it is not part of `npm test`. Run it after changing anything under `extension/` or `src/linked*.ts`. The first time it ran, it found that Chrome lets an extension debug its own pages. The extension's own page had just been shared with the agent, along with everything the extension itself is allowed to do. The worker now refuses anything that is not an ordinary web page.
 
 ## Things that go wrong
 

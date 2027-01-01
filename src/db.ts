@@ -327,6 +327,61 @@ CREATE TABLE IF NOT EXISTS linked_access (
   PRIMARY KEY (browser_id, agent_id)
 );
 
+-- Files somebody sent to a browser (files.ts). A hosted browser's files are whatever is in its
+-- downloads folder, so there this only says who sent one. A linked browser has no folder on
+-- this side, so there the row is the file.
+CREATE TABLE IF NOT EXISTS shared_files (
+  id TEXT PRIMARY KEY,
+  browser_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  size INTEGER,
+  mtime INTEGER,
+  -- What the bucket it is in calls it (storage.ts). Null: on this disk.
+  object TEXT,
+  -- 'admin', 'agent', or 'computer' for the person at a linked browser.
+  sent_by_type TEXT NOT NULL,
+  sent_by_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  upload_hash TEXT UNIQUE,
+  upload_until TEXT,
+  -- Null until all of it has arrived.
+  ready_at TEXT,
+  expires_at TEXT,
+  -- What the person at a linked browser did with a file sent to them.
+  saved_at TEXT,
+  dismissed_at TEXT
+);
+
+-- One link per file. The token is stored as it is, unlike every other token here: it opens one
+-- file that is on this same disk already, and being able to copy the same link again later is
+-- worth more than hiding it from somebody who has the file. Exports leave these out.
+CREATE TABLE IF NOT EXISTS file_links (
+  id TEXT PRIMARY KEY,
+  browser_id TEXT NOT NULL,
+  -- shared_files.id on a linked browser. Null for one in a hosted browser's folder, which its
+  -- name, size and time identify: a file put there since under the same name was not shared.
+  file_id TEXT,
+  name TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  mtime INTEGER,
+  token TEXT NOT NULL UNIQUE,
+  -- The copy downloads are sent to, once there is one (storage.ts).
+  object TEXT,
+  made_by_type TEXT NOT NULL,
+  made_by_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  opened INTEGER NOT NULL DEFAULT 0,
+  last_opened_at TEXT
+);
+
+-- Copies to delete from wherever they were put (storage.ts). Kept until that has happened, so
+-- one that could not be reached is tried again instead of being paid for from then on.
+CREATE TABLE IF NOT EXISTS storage_trash (
+  object TEXT PRIMARY KEY,
+  at TEXT NOT NULL
+);
+
 -- Workers: other services running this image with TALLYLAMP_JOIN, which run Chrome for this
 -- instance. The secret is what this instance sends to a worker and a worker sends back, so
 -- it is stored in clear, like proxy credentials: protect /data and its backups.
@@ -477,6 +532,8 @@ CREATE INDEX IF NOT EXISTS idx_grants_grantee ON browser_grants(grantee_id);
 CREATE INDEX IF NOT EXISTS idx_requests_browser ON browser_requests(browser_id, state);
 CREATE INDEX IF NOT EXISTS idx_requests_requester ON browser_requests(requester_id, state);
 CREATE INDEX IF NOT EXISTS idx_tunnels_browser ON browser_tunnels(browser_id);
+CREATE INDEX IF NOT EXISTS idx_shared_files_browser ON shared_files(browser_id);
+CREATE INDEX IF NOT EXISTS idx_file_links_browser ON file_links(browser_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tunnels_authority ON browser_tunnels(browser_id, host, port) WHERE revoked_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_links_browser ON browser_links(browser_id);
 CREATE INDEX IF NOT EXISTS idx_browser_site_access_browser ON browser_site_access(browser_id);

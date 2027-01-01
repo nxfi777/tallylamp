@@ -10,7 +10,7 @@ import { packArchive, unpackArchive } from "./archive.js";
 
 const ID = /^[a-zA-Z0-9_-]{1,100}$/;
 const OMIT = new Set(["SingletonLock", "SingletonCookie", "SingletonSocket", "DevToolsActivePort"]);
-const TRANSIENT = ["control_leases", "sessions", "viewer_tickets", "oauth_codes", "browser_tunnels", "link_pairings", "browser_requests", "browser_guests", "guest_sessions", "deleted_profile_snapshots"];
+const TRANSIENT = ["control_leases", "sessions", "viewer_tickets", "oauth_codes", "browser_tunnels", "link_pairings", "browser_requests", "browser_guests", "guest_sessions", "deleted_profile_snapshots", "shared_files", "file_links", "storage_trash"];
 type Manifest = {
   format: "tallylamp"; version: 1; release: string; platform: string; createdAt: string;
   browsers: Array<{ id: string; name: string; slug: string; kind: string }>;

@@ -19,7 +19,8 @@ import type { ChromeRuntime } from "./chrome.js";
 import type { Principal } from "./auth.js";
 import { launchEstimate } from "./host-limits.js";
 import { forwardHttp, forwardUpgrade, type RelayTarget } from "./relay.js";
-import { makeJoinToken, MAX_UPLOAD_BYTES, receiveProfile, sha256, uploadStaging, type WorkerStartResult, type WorkerState } from "./worker.js";
+import type { FolderFile } from "./folder.js";
+import { makeJoinToken, MAX_UPLOAD_BYTES, receiveDownloads, receiveProfile, sha256, uploadStaging, type WorkerStartResult, type WorkerState } from "./worker.js";
 import { MAX_CHUNK, serveTunnelDials } from "./tunnels.js";
 import { remoteSpawner } from "./x11-remote.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -364,6 +365,8 @@ export class Workers {
       return Err.browserUnavailable(`Worker ${w.name} refused this instance. It may have joined another one; remove it here and add it again.`);
     }
     if (json.error?.code === "fleet_full") return Err.fleetFull(message);
+    if (json.error?.code === "not_found") return Err.notFound(message);
+    if (json.error?.code === "disk_full") return new AppError("disk_full", `Worker ${w.name}: ${message}`, 507);
     return Err.browserUnavailable(`Worker ${w.name}: ${message}`);
   }
 
@@ -473,6 +476,70 @@ export class Workers {
     };
   }
 
+  /** The files of a browser on a worker (folder.ts), newest first. */
+  async folder(row: BrowserRow): Promise<FolderFile[]> {
+    return (await this.call<{ files: FolderFile[] }>(this.row(row.worker_id!), "GET", `/worker/v1/browsers/${row.id}/files`)).files;
+  }
+
+  async deleteFile(row: BrowserRow, name: string): Promise<void> {
+    await this.call(this.row(row.worker_id!), "DELETE", this.filePath(row, name));
+  }
+
+  /** A copy of one of its files where upload_file may use it. Returns its path there. */
+  async stageFile(row: BrowserRow, name: string): Promise<string> {
+    const w = this.row(row.worker_id!);
+    const { path: there } = await this.call<{ path: string }>(w, "POST", `${this.filePath(row, name)}/stage`, undefined, TRANSFER_TIMEOUT_MS);
+    if (!there.startsWith(uploadStaging(row.id) + path.sep)) throw this.otherTemp(w, there, uploadStaging(row.id));
+    return there;
+  }
+
+  /** The bridge here only takes paths under this host's temp directory, and Chrome there opens them. */
+  private otherTemp(w: WorkerRow, there: string | undefined, here: string): AppError {
+    return Err.browserUnavailable(
+      `Worker ${w.name} keeps uploads at ${there ?? "an unknown path"} and this instance at ${here}, so the file cannot be handed to its Chrome. Give both the same temp directory.`,
+    );
+  }
+
+  /** Read one of its files. The worker answers ranges and HEAD itself, so those go through as asked. */
+  async openFile(row: BrowserRow, name: string, opts: { method?: string; range?: string; signal?: AbortSignal } = {}): Promise<Response> {
+    const w = this.row(row.worker_id!);
+    let res: Response;
+    try {
+      res = await fetch(w.url + this.filePath(row, name), {
+        method: opts.method ?? "GET",
+        headers: { authorization: `Bearer ${w.secret}`, ...(opts.range ? { range: opts.range } : {}) },
+        signal: opts.signal,
+      });
+    } catch (e) {
+      throw this.unreachable(w, e);
+    }
+    if (res.ok || res.status === 416) return res;
+    throw this.refused(w, res.status, (await res.json().catch(() => ({}))) as { error?: { code?: string; message?: string } });
+  }
+
+  async putFile(row: BrowserRow, name: string, file: string): Promise<FolderFile> {
+    const w = this.row(row.worker_id!);
+    let res: Response;
+    try {
+      res = await fetch(w.url + this.filePath(row, name), {
+        method: "PUT",
+        headers: { authorization: `Bearer ${w.secret}`, "content-type": "application/octet-stream" },
+        body: Readable.toWeb(createReadStream(file)) as ReadableStream<Uint8Array>,
+        duplex: "half",
+        signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS),
+      } as RequestInit);
+    } catch (e) {
+      throw this.unreachable(w, e);
+    }
+    const body = (await res.json().catch(() => ({}))) as FolderFile & { error?: { code?: string; message?: string } };
+    if (!res.ok) throw this.refused(w, res.status, body);
+    return body;
+  }
+
+  private filePath(row: BrowserRow, name: string): string {
+    return `/worker/v1/browsers/${row.id}/files/${encodeURIComponent(name)}`;
+  }
+
   /**
    * upload_file for a browser on a worker. The bridge reads the path here and Chrome reads it
    * there, so each file is put at one path on both hosts, under a folder of its own, and the
@@ -533,11 +600,7 @@ export class Workers {
       }
       const body = (await res.json().catch(() => ({}))) as { path?: string; error?: { code?: string; message?: string } };
       if (!res.ok) throw this.refused(w, res.status, body);
-      if (body.path !== here) {
-        throw Err.browserUnavailable(
-          `Worker ${w.name} keeps uploads at ${body.path ?? "an unknown path"} and this instance at ${here}, so the file cannot be handed to its Chrome. Give both the same temp directory.`,
-        );
-      }
+      if (body.path !== here) throw this.otherTemp(w, body.path, here);
       out.push(here);
     }
     return out;
@@ -745,10 +808,8 @@ export class Workers {
       const problem = w && this.unusable(w);
       if (problem) throw Err.browserUnavailable(problem);
     }
-    const profilePath = `/worker/v1/browsers/${row.id}/profile`;
     const auth = (w: WorkerRow) => ({ authorization: `Bearer ${w.secret}` });
     const signal = AbortSignal.timeout(TRANSFER_TIMEOUT_MS);
-    const local = profileDir(row.id);
 
     // Every copy passes through this, so the dashboard can say how much has crossed so far.
     let copied = 0;
@@ -760,22 +821,22 @@ export class Workers {
           ctrl.enqueue(chunk);
         },
       }));
-    const pull = async (w: WorkerRow): Promise<ReadableStream<Uint8Array> | null> => {
+    const pull = async (w: WorkerRow, what: string): Promise<ReadableStream<Uint8Array> | null> => {
       let res: Response;
       try {
-        res = await fetch(w.url + profilePath, { headers: auth(w), signal });
+        res = await fetch(`${w.url}/worker/v1/browsers/${row.id}/${what}`, { headers: auth(w), signal });
       } catch (e) {
         throw this.unreachable(w, e);
       }
-      // Never started there: it has no profile yet, so there is nothing to bring.
+      // Never started there, or never downloaded anything: there is nothing to bring.
       if (res.status === 404) return null;
       if (!res.ok || !res.body) throw this.refused(w, res.status, (await res.json().catch(() => ({}))) as { error?: { message?: string } });
       return res.body;
     };
-    const push = async (w: WorkerRow, body: ReadableStream<Uint8Array>): Promise<void> => {
+    const push = async (w: WorkerRow, what: string, body: ReadableStream<Uint8Array>): Promise<void> => {
       let res: Response;
       try {
-        res = await fetch(w.url + profilePath, {
+        res = await fetch(`${w.url}/worker/v1/browsers/${row.id}/${what}`, {
           method: "PUT",
           headers: { ...auth(w), "content-type": "application/x-tar" },
           body,
@@ -788,25 +849,33 @@ export class Workers {
       if (!res.ok) throw this.refused(w, res.status, (await res.json().catch(() => ({}))) as { error?: { message?: string } });
     };
 
-    if (src && dst) {
-      const body = await pull(src);
-      if (body) await push(dst, counted(body));
-    } else if (src) {
-      const body = await pull(src);
-      mkdirSync(path.dirname(local), { recursive: true });
-      if (body) await receiveProfile(Readable.fromWeb(counted(body) as import("node:stream/web").ReadableStream), path.dirname(local), row.id);
-      else mkdirSync(local, { recursive: true });
-    } else if (dst) {
-      mkdirSync(local, { recursive: true });
-      const tar = spawn("tar", ["-C", path.dirname(local), "-cf", "-", path.basename(local)], { stdio: ["ignore", "pipe", "pipe"] });
-      const packed = new Promise<void>((resolve, reject) => {
-        tar.on("error", reject);
-        tar.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`could not pack the profile: tar exited ${code}`))));
-      });
-      try {
-        await Promise.all([push(dst, counted(Readable.toWeb(tar.stdout) as ReadableStream<Uint8Array>)), packed]);
-      } finally {
-        tar.kill();
+    mkdirSync(path.dirname(downloadDir(row.id)), { recursive: true });
+    const folders = [
+      { what: "profile", local: profileDir(row.id), receive: receiveProfile },
+      { what: "downloads", local: downloadDir(row.id), receive: receiveDownloads },
+    ];
+    for (const { what, local, receive } of folders) {
+      if (src && dst) {
+        const body = await pull(src, what);
+        if (body) await push(dst, what, counted(body));
+      } else if (src) {
+        const body = await pull(src, what);
+        mkdirSync(path.dirname(local), { recursive: true });
+        if (body) await receive(Readable.fromWeb(counted(body) as import("node:stream/web").ReadableStream), path.dirname(local), row.id);
+        else if (what === "profile") mkdirSync(local, { recursive: true });
+      } else if (dst) {
+        if (what === "profile") mkdirSync(local, { recursive: true });
+        else if (!existsSync(local)) continue;
+        const tar = spawn("tar", ["-C", path.dirname(local), "-cf", "-", path.basename(local)], { stdio: ["ignore", "pipe", "pipe"] });
+        const packed = new Promise<void>((resolve, reject) => {
+          tar.on("error", reject);
+          tar.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`could not pack the ${what}: tar exited ${code}`))));
+        });
+        try {
+          await Promise.all([push(dst, what, counted(Readable.toWeb(tar.stdout) as ReadableStream<Uint8Array>)), packed]);
+        } finally {
+          tar.kill();
+        }
       }
     }
 
@@ -819,8 +888,8 @@ export class Workers {
     if (src) {
       await this.call(src, "DELETE", `/worker/v1/browsers/${row.id}`).catch((e) =>
         log.warn("moved a browser but could not delete its old profile", { id: row.id, worker: src.name, error: (e as Error).message }));
-    } else if (existsSync(local)) {
-      rmSync(local, { recursive: true, force: true });
+    } else {
+      for (const { local } of folders) rmSync(local, { recursive: true, force: true });
     }
   }
 }

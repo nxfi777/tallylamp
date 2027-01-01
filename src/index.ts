@@ -91,6 +91,7 @@ async function main(): Promise<void> {
     }
     try {
       sweepLinks();
+      void browsers.files.sweep().catch((e: Error) => log.warn("file sweep failed", { error: e.message }));
     } catch (e) {
       log.warn("link sweep failed", { error: (e as Error).message });
     }

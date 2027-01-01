@@ -142,6 +142,19 @@ count Chrome saw.
 | `TALLYLAMP_GPU` | no | `auto`; uses the available renderer |
 | `TALLYLAMP_ALLOW_PRIVATE_NETWORK` | no | default blocked |
 
+## File storage settings
+
+None of these is needed: [files](files.md) are served from this instance, and Railway
+charges for what it sends. With a bucket, downloads come from the bucket. The
+administrator can also connect one under **Settings → Files** in the dashboard.
+
+| Name | Required | Notes |
+| --- | --- | --- |
+| `TALLYLAMP_S3_ENDPOINT` | no | The bucket's S3 address. For a Railway bucket called Bucket: `${{Bucket.ENDPOINT}}` |
+| `TALLYLAMP_S3_BUCKET` | no | Its name: `${{Bucket.BUCKET}}` |
+| `TALLYLAMP_S3_ACCESS_KEY_ID` | no | `${{Bucket.ACCESS_KEY_ID}}` |
+| `TALLYLAMP_S3_SECRET_ACCESS_KEY` | no | `${{Bucket.SECRET_ACCESS_KEY}}` |
+
 ## OAuth settings
 
 | Name | Required | Notes |

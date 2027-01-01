@@ -41,6 +41,7 @@ Before you install, you should know what Chrome is going to say. It will warn th
 - It attaches to a tab only after you press Share this tab. Installing it shares nothing, and neither does connecting it.
 - Chrome shows a "started debugging this browser" bar the whole time anything is shared. No extension can hide that bar, and pressing Cancel on it stops sharing.
 - It refuses the parts of the DevTools Protocol that reach past the tab, such as reading every cookie in the browser, listing or opening other tabs, uploading files from your disk, or reading another site's storage.
+- It sends a file only when you choose it in the panel, and saves one only when you press Save.
 - Sharing is kept to the tab's own site by default. If the tab leaves that site, sharing stops.
 - The agent can't open your Tallylamp dashboard, which is where its requests get approved.
 - If your server is unreachable for a minute, every shared tab is handed back.
@@ -54,7 +55,7 @@ Setting it up
 4. Open the tab you want to hand over and press Share this tab.
 
 Where your data goes
-The extension talks only to the server you connect it to. It has no analytics and no sign-up, and the developer receives nothing from it. What the agent reads in a shared tab goes to your server, then to the agents you approved. The privacy policy is at https://tallylamp.dev/privacy.
+The extension talks only to the server you connect it to, and for files to the storage that server uses. It has no analytics and no sign-up, and the developer receives nothing from it. What the agent reads in a shared tab, and any file you send, goes to your server, then to the agents you approved. The privacy policy is at https://tallylamp.dev/privacy.
 
 It works in Chrome, Edge, Brave, Vivaldi, Opera and Arc, from version 125. The code is MIT-licensed, in the extension folder of github.com/nxfi777/tallylamp.
 ```
@@ -78,7 +79,7 @@ It names the install warning before the reader meets it, then lists what limits 
 | `alarms` | A 30-second alarm reconnects to the user's server after Chrome suspends the service worker. Without it, shared tabs would go unreachable and could not be handed back promptly when the server disappears. |
 | `sidePanel` | The toolbar icon opens the extension as a side panel. It stays open beside the tab being shared, where a popup would close on the first click into the page. |
 
-There are no host permissions. The only sites the extension contacts are the user's own server, which answers with CORS for any origin, and the `chrome.debugger` target the user shared.
+There are no host permissions. The only sites the extension contacts are the user's own server, which answers with CORS for any origin, the `chrome.debugger` target the user shared, and, when the user sends or saves a file, the storage bucket that server uses, at an address the server signs for that one file.
 
 **Remote code:** No. Every script is in the package, and it has no `eval`, no remote scripts and no build step.
 
@@ -86,7 +87,7 @@ There are no host permissions. The only sites the extension contacts are the use
 
 | Category | Why |
 |---|---|
-| Website content | Page content, screenshots, network responses and console messages from shared tabs |
+| Website content | Page content, screenshots, network responses and console messages from shared tabs, and the files the user chooses to send |
 | Web history | The address and title of each shared tab |
 | User activity | Network requests the agent can observe in a shared tab |
 | Authentication information | The link token, plus cookies and storage the agent can read for the shared tab's own site |

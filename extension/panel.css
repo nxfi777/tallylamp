@@ -301,6 +301,20 @@ h3 { font-size: 14px; line-height: 20px; font-weight: 600; }
 .xrow .s { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; font-size: 12px; line-height: 16px; color: var(--text-3); }
 .xrow .acts { display: flex; align-items: center; gap: 2px; }
 
+/* ---------- files, both ways ---------- */
+/* A file's name is how it is told from the next one, so it wraps instead of losing its end. */
+.xrow.file .t { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.xrow.file { position: relative; }
+.xrow .s.bad { color: var(--danger); }
+.xrow.sent .fav { color: var(--ok); background: var(--ok-bg); }
+.xbar { display: none; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--line-2); }
+.xrow.sending .xbar { display: block; }
+.xbar i { display: block; height: 100%; background: var(--text); transform: scaleX(0); transform-origin: left; transition: transform var(--d) linear; }
+html.drop::after {
+  content: "Drop to send to your agent"; position: fixed; inset: 8px; z-index: 70; display: grid; place-content: center; pointer-events: none;
+  border: 2px dashed var(--line-3); border-radius: var(--r-lg); background: color-mix(in srgb, var(--bg) 92%, transparent); font-weight: 500;
+}
+
 /* ---------- banners ---------- */
 .xban { position: relative; overflow: hidden; display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--r-lg); border: 1px solid; }
 .xban.in { animation: slideDown var(--d-slow) var(--ease-out) var(--age, 0ms) backwards; }

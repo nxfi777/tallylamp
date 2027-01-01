@@ -1,0 +1,32 @@
+/* The page a shared file's link opens. Tokens and the font come from guest.css. */
+body { align-items: center; justify-content: center; }
+.file { width: 100%; max-width: 480px; margin: auto; padding: 32px 24px; }
+.file h1 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+.file p { margin: 8px 0 0; color: var(--muted); font-size: 15px; line-height: 22px; }
+.file .small { margin-top: 16px; font-size: 13px; line-height: 18px; }
+.get {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 160px;
+  min-height: 44px;
+  margin-top: 24px;
+  padding: 0 20px;
+  border-radius: var(--radius);
+  background: var(--primary);
+  color: var(--primary-fg);
+  font-size: 15px;
+  font-weight: 500;
+  text-decoration: none;
+}
+.get:hover { opacity: 0.9; }
+@media (max-width: 480px) {
+  .get { width: 100%; }
+}

@@ -480,6 +480,43 @@ A compromised server, or a stolen link token, can drive the tabs that are shared
 at that moment and nothing else. It cannot share a tab, and it cannot widen a
 site limit. See [linked browsers](linked-browsers.md).
 
+It can also read the files that were sent to and from that computer through the
+extension. It cannot fetch one from the person's disk: the extension sends only
+what they choose in the panel.
+
+## Files
+
+Three kinds of address work without signing in, because having one is the
+permission:
+
+- **A share link**, `/f/TOKEN/NAME`, downloads one file until it expires or is
+  turned off: a day by default, 30 days at most. The token is 128 random bits and
+  is stored readable, because the dashboard shows the link again. Somebody who
+  reads the database can use the live links in it.
+- **An upload address**, `/u/TOKEN`, takes one file for one browser and works for
+  6 hours. All it tells is the file's name and how much of it has arrived. Only the
+  address's hash is stored.
+- **A bucket's own address**, when a [bucket](files.md#a-bucket) is connected. It is
+  signed for one object and one method, and lasts 5 minutes for a download or 6
+  hours for an upload. Turning a link off stops new ones at once, and one already
+  handed out can work until its 5 minutes are over.
+
+A downloaded file is somebody else's content on the dashboard's origin. It is always
+sent as an attachment with `nosniff` and a sandboxed content policy, so a browser
+that displays it anyway gives it no script and no access to the dashboard. The page a
+link opens contains no script.
+
+An agent sees the files of its own browsers. In a borrowed browser it needs control,
+and sees only what arrived after the grant began, so a loan does not open what the
+owner downloaded before. Tallylamp's file tools take names and never paths, so they
+cannot be pointed at the database or another browser's folder. `upload_file` also
+takes a path, but only under the host's temp directory. Guests have no access to
+files.
+
+The keys of a connected bucket or transfer.sh server are stored unencrypted in
+SQLite. They are never returned by the API, and exports include them. Give
+Tallylamp a key that opens one bucket and nothing else.
+
 ## Process isolation
 
 Chrome receives only an allowlisted environment, including `PATH`, `HOME`,

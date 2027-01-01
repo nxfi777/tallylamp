@@ -12,6 +12,7 @@ import { packArchive } from "./archive.js";
 import { WebSocketServer } from "ws";
 import { setTimeout as sleep } from "node:timers/promises";
 import { config } from "./config.js";
+import { AppError, errorBody } from "./errors.js";
 import { log } from "./log.js";
 import { chromeVersion, clearSingletonLocks, exited, launchChrome, stopRuntime, type ChromeRuntime, type GpuStatus, type SandboxStatus } from "./chrome.js";
 import { startFakeChrome } from "./fake-chrome.js";
@@ -25,6 +26,7 @@ import { allowedFfmpeg, allowedXdotool, xFrame, X_ERROR, X_EXIT, X_STDOUT } from
 import { acceptLinkedBridge, LINKED_BRIDGE_THREADS } from "./linked-bridge.js";
 import { bridgeFilesDir } from "./bridge-files.js";
 import { PageCacheEvictor } from "./page-cache.js";
+import { folderFile, listFolder, mergeFolder, placeInFolder, receiveInto, removeFromFolder, stageFromFolder } from "./folder.js";
 
 /**
  * A worker: this image started with TALLYLAMP_JOIN. It runs Chrome for another Tallylamp
@@ -136,8 +138,11 @@ export async function startWorker(opts: WorkerOptions): Promise<{
 }> {
   const profiles = path.join(opts.dataDir, "profiles");
   const downloads = path.join(opts.dataDir, "downloads");
+  const incoming = path.join(opts.dataDir, "files");
   mkdirSync(profiles, { recursive: true });
   mkdirSync(downloads, { recursive: true });
+  // Only ever holds files on their way in, and nothing is on its way in yet.
+  rmSync(incoming, { recursive: true, force: true });
   const identityFile = path.join(opts.dataDir, "worker.json");
 
   let identity: Identity | null = null;
@@ -376,25 +381,28 @@ export async function startWorker(opts: WorkerOptions): Promise<{
         AbortSignal.any([abort.signal, AbortSignal.timeout(30 * 60_000)]));
     } finally { res.off("close", disconnected); exporting.delete(id); }
   }));
-  app.get("/worker/v1/browsers/:id/profile", route((req, res) => {
-    const id = browserId(req);
-    assertStopped(id);
-    if (!existsSync(path.join(profiles, id))) throw new Refused(404, "not_found", "this worker has no profile for that browser");
-    const tar = spawn("tar", ["-C", profiles, "-cf", "-", id], { stdio: ["ignore", "pipe", "pipe"] });
-    res.setHeader("Content-Type", "application/x-tar");
-    tar.stdout.pipe(res);
-    tar.on("close", (code) => {
-      if (code !== 0) res.destroy(new Error(`tar exited ${code}`));
-    });
-    tar.on("error", () => res.destroy());
-    res.on("close", () => tar.kill());
-  }));
-  app.put("/worker/v1/browsers/:id/profile", route(async (req, res) => {
-    const id = browserId(req);
-    assertStopped(id);
-    await receiveProfile(req, profiles, id);
-    res.json({ received: true });
-  }));
+  // What a move between hosts carries: the profile, and the files the browser has.
+  for (const [what, root] of [["profile", profiles], ["downloads", downloads]] as const) {
+    app.get(`/worker/v1/browsers/:id/${what}`, route((req, res) => {
+      const id = browserId(req);
+      assertStopped(id);
+      if (!existsSync(path.join(root, id))) throw new Refused(404, "not_found", `this worker has no ${what} for that browser`);
+      const tar = spawn("tar", ["-C", root, "-cf", "-", id], { stdio: ["ignore", "pipe", "pipe"] });
+      res.setHeader("Content-Type", "application/x-tar");
+      tar.stdout.pipe(res);
+      tar.on("close", (code) => {
+        if (code !== 0) res.destroy(new Error(`tar exited ${code}`));
+      });
+      tar.on("error", () => res.destroy());
+      res.on("close", () => tar.kill());
+    }));
+    app.put(`/worker/v1/browsers/:id/${what}`, route(async (req, res) => {
+      const id = browserId(req);
+      assertStopped(id);
+      await (what === "profile" ? receiveProfile : receiveDownloads)(req, root, id);
+      res.json({ received: true });
+    }));
+  }
 
   // Full browser and the agent desktop tools (x11-remote.ts): one ffmpeg or xdotool command
   // against this browser's display. Its stdout and exit come back framed, and the command dies
@@ -489,6 +497,37 @@ export async function startWorker(opts: WorkerOptions): Promise<{
     res.json({ path: dest });
   }));
 
+  // A browser's files (folder.ts). They outlast the Chrome that saved them, so unlike an upload
+  // none of this needs it running.
+  const folder = (id: string) => path.join(downloads, id);
+  app.get("/worker/v1/browsers/:id/files", route(async (req, res) => {
+    res.json({ files: await listFolder(folder(browserId(req))) });
+  }));
+  app.get("/worker/v1/browsers/:id/files/:name", route(async (req, res) => {
+    const file = await folderFile(folder(browserId(req)), req.params.name!);
+    res.type("application/octet-stream");
+    res.sendFile(file.path, { dotfiles: "allow", cacheControl: false });
+  }));
+  app.put("/worker/v1/browsers/:id/files/:name", route(async (req, res) => {
+    const id = browserId(req);
+    if (exporting.has(id)) throw new Refused(409, "browser_unavailable", "this browser is being exported", true);
+    const part = path.join(incoming, randomBytes(8).toString("hex"));
+    try {
+      await receiveInto(part, req, 0, Infinity);
+      res.json(await placeInFolder(folder(id), req.params.name!, part));
+    } finally {
+      rmSync(part, { force: true });
+    }
+  }));
+  app.delete("/worker/v1/browsers/:id/files/:name", route(async (req, res) => {
+    await removeFromFolder(folder(browserId(req)), req.params.name!);
+    res.json({ deleted: true });
+  }));
+  app.post("/worker/v1/browsers/:id/files/:name/stage", route(async (req, res) => {
+    const id = browserId(req);
+    res.json({ path: await stageFromFolder(folder(id), req.params.name!, path.join(uploadStaging(id), randomBytes(6).toString("hex"))) });
+  }));
+
   app.all("/worker/v1/browsers/:id/cdp/*", route((req, res) => {
     const id = browserId(req);
     const e = running.get(id);
@@ -502,11 +541,18 @@ export async function startWorker(opts: WorkerOptions): Promise<{
       res.status(err.status).json({ error: { code: err.code, message: err.message, retryable: err.retryable } });
       return;
     }
+    if (err instanceof AppError) {
+      res.status(err.status).json(errorBody(err));
+      return;
+    }
     log.warn("worker request failed", { error: (err as Error).message });
     res.status(500).json({ error: { code: "internal", message: (err as Error).message, retryable: true } });
   });
 
   const server = http.createServer(app);
+  // Node drops a request that takes five minutes to arrive, and a profile or a file can. Its
+  // headers still have one minute.
+  server.requestTimeout = 0;
   const tunnelSockets = new WebSocketServer({ noServer: true, maxPayload: MAX_CHUNK + 64 * 1024 });
   const bridgeSockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
   server.on("upgrade", (req, socket, head) => {
@@ -596,9 +642,9 @@ export async function startWorker(opts: WorkerOptions): Promise<{
   return { port, identity, close, dialTunnel };
 }
 
-/** Unpack a tar stream into a fresh directory, then swap it in, so a broken upload leaves the old profile alone. */
-export async function receiveProfile(stream: NodeJS.ReadableStream, profiles: string, id: string): Promise<void> {
-  const incoming = path.join(profiles, `.incoming-${id}-${randomBytes(4).toString("hex")}`);
+/** Unpack one browser's folder beside where it goes, and hand it over only once it is whole. */
+async function receiveFolder(stream: NodeJS.ReadableStream, root: string, id: string, place: (unpacked: string, dest: string) => void | Promise<void>): Promise<void> {
+  const incoming = path.join(root, `.incoming-${id}-${randomBytes(4).toString("hex")}`);
   mkdirSync(incoming, { recursive: true });
   try {
     await new Promise<void>((resolve, reject) => {
@@ -613,15 +659,24 @@ export async function receiveProfile(stream: NodeJS.ReadableStream, profiles: st
       stream.pipe(tar.stdin);
     });
     const unpacked = path.join(incoming, id);
-    if (!existsSync(unpacked)) throw new Error("the archive did not hold that browser's profile");
-    const dest = path.join(profiles, id);
-    rmSync(dest, { recursive: true, force: true });
-    renameSync(unpacked, dest);
-    clearSingletonLocks(dest);
+    if (!existsSync(unpacked)) throw new Error("the archive did not hold that browser's folder");
+    await place(unpacked, path.join(root, id));
   } finally {
     rmSync(incoming, { recursive: true, force: true });
   }
 }
+
+/** Swapped in last, so a broken upload leaves the old profile alone. */
+export const receiveProfile = (stream: NodeJS.ReadableStream, profiles: string, id: string): Promise<void> =>
+  receiveFolder(stream, profiles, id, (unpacked, dest) => {
+    rmSync(dest, { recursive: true, force: true });
+    renameSync(unpacked, dest);
+    clearSingletonLocks(dest);
+  });
+
+/** Files it still has here from before stay, beside the ones it brings. */
+export const receiveDownloads = (stream: NodeJS.ReadableStream, downloads: string, id: string): Promise<void> =>
+  receiveFolder(stream, downloads, id, mergeFolder);
 
 async function post(url: string, body: unknown): Promise<{ status: number; json: { error?: { message?: string } | string } & Record<string, unknown> }> {
   const res = await fetch(url, {

@@ -126,8 +126,8 @@ export function setFakeTargets(targets: typeof DEFAULT_TARGETS | null): void {
 const cdpSockets = new Set<WebSocket>();
 
 /** Send one CDP event to every connected client, e.g. a Target.targetDestroyed. */
-export function emitFakeEvent(method: string, params: Record<string, unknown>): void {
-  for (const ws of cdpSockets) ws.send(JSON.stringify({ method, params }));
+export function emitFakeEvent(method: string, params: Record<string, unknown>, sessionId?: string): void {
+  for (const ws of cdpSockets) ws.send(JSON.stringify({ method, params, sessionId }));
 }
 
 let FAKE_HISTORY: { currentIndex: number; entries: Array<{ id: number; url: string; title?: string }> } | null = null;
@@ -169,6 +169,10 @@ function attachCdp(ws: WebSocket) {
       // target here, so a cast left behind would refuse the next attach's start.
       for (const c of [...casts]) if (c.ws === ws && c.envelope === msg.params?.sessionId) casts.delete(c);
       ok({});
+      return;
+    }
+    if (msg.method === "DOM.describeNode") {
+      ok({ node: { nodeName: "INPUT", attributes: ["type", "file", "accept", ".pdf,image/*"] } });
       return;
     }
     if (msg.method === "Browser.getWindowForTarget") {

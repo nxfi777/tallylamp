@@ -1,7 +1,10 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { startTestServer, json, type TestCtx } from "./helpers.js";
-import { fakeCdpCalls, resetFakeCdp, setFakeTargets } from "../src/fake-chrome.js";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { downloadDir } from "../src/config.js";
+import { emitFakeEvent, fakeCdpCalls, resetFakeCdp, setFakeTargets } from "../src/fake-chrome.js";
 import { hub } from "../src/events.js";
 import { safeCursor, safeNavigationUrl, cleanPaste } from "../src/viewer.js";
 
@@ -692,6 +695,103 @@ describe("viewer tab strip and 1:1 window", () => {
     } finally {
       ws.close();
       own.browsers.releaseControl(id);
+    }
+  });
+
+  it("asks for a file when a page does, and puts the chosen one in the page", async () => {
+    const folder = downloadDir(id);
+    mkdirSync(folder, { recursive: true });
+    for (const name of ["report.pdf", "photo.png"]) writeFileSync(path.join(folder, name), name);
+    const calls = (method: string) => fakeCdpCalls.filter((c) => c.method === method);
+    const intercepts = () => calls("Page.setInterceptFileChooserDialog").map((c) => [c.sessionId, c.params.enabled]);
+
+    const lease = own.browsers.acquireControl(id, "human", "admin", { force: true });
+    const { ws, seen } = await openSocket("control");
+    const asked = () => seen.filter((m) => m.type === "chooser");
+    const tick = () => new Promise((r) => setTimeout(r, 80));
+    try {
+      resetFakeCdp();
+      emitFakeEvent("Page.fileChooserOpened", { mode: "selectSingle", backendNodeId: 7 });
+      await tick();
+      assert.equal(asked().length, 0, "a socket that has not bound its lease must not be asked");
+
+      ws.send(JSON.stringify({ type: "heartbeat", leaseToken: lease.leaseToken }));
+      await tick();
+      const [[page, on]] = intercepts() as [[string, boolean]];
+      assert.equal(on, true);
+
+      // A frame from another site is a target of its own, and its inputs only answer there.
+      emitFakeEvent("Target.attachedToTarget", { sessionId: "frame-1", targetInfo: { targetId: "f1", type: "iframe", url: "https://other.test/" } }, page);
+      await tick();
+      assert.deepEqual(intercepts(), [[page, true], ["frame-1", true]]);
+
+      emitFakeEvent("Page.fileChooserOpened", { mode: "selectSingle", backendNodeId: 42 }, "frame-1");
+      await tick();
+      assert.deepEqual(asked(), [{ type: "chooser", id: 1, multiple: false, accept: ".pdf,image/*" }]);
+
+      ws.send(JSON.stringify({ type: "chooseFiles", id: 1, files: ["report.pdf", "photo.png"] }));
+      await tick();
+      // Chrome is given a copy, so deleting the file later does not pull it out from under the page.
+      const given = () =>
+        calls("DOM.setFileInputFiles").map((c) => [
+          c.sessionId,
+          c.params.backendNodeId,
+          (c.params.files as string[]).map((file) => `${path.basename(file)}: ${readFileSync(file, "utf8")}`),
+        ]);
+      assert.deepEqual(given(), [["frame-1", 42, ["report.pdf: report.pdf"]]], "an input for one file gets one, in the frame that asked");
+      ws.send(JSON.stringify({ type: "chooseFiles", id: 1, files: ["photo.png"] }));
+      await tick();
+      assert.equal(given().length, 1, "a request is answered once");
+
+      emitFakeEvent("Page.fileChooserOpened", { mode: "selectMultiple", backendNodeId: 43 }, page);
+      await tick();
+      ws.send(JSON.stringify({ type: "chooseFiles", id: 2, files: ["report.pdf", "photo.png"] }));
+      await tick();
+      assert.deepEqual(given()[1], [page, 43, ["report.pdf: report.pdf", "photo.png: photo.png"]]);
+
+      // Only this browser's own files, whatever the client sends.
+      for (const name of ["../../tallylamp.db", "/etc/hosts", "missing.pdf"]) {
+        seen.length = 0;
+        emitFakeEvent("Page.fileChooserOpened", { mode: "selectSingle", backendNodeId: 44 }, page);
+        await tick();
+        ws.send(JSON.stringify({ type: "chooseFiles", id: asked()[0]!.id, files: [name] }));
+        await tick();
+        assert.ok(seen.some((m) => m.type === "notice"), `${name} must be refused out loud`);
+      }
+      assert.equal(given().length, 2);
+
+      // showOpenFilePicker has no input behind it, so there is nothing to fill in.
+      seen.length = 0;
+      emitFakeEvent("Page.fileChooserOpened", { mode: "selectSingle" }, page);
+      await tick();
+      assert.equal(asked().length, 0);
+      assert.match(String(seen.find((m) => m.type === "notice")?.message), /Full browser/);
+
+      emitFakeEvent("Page.fileChooserOpened", { mode: "selectSingle", backendNodeId: 45 }, page);
+      await tick();
+      resetFakeCdp();
+      own.browsers.releaseControl(id);
+      await tick();
+      assert.deepEqual(intercepts(), [[page, false]], "an agent answers its own pages once control is returned");
+      ws.send(JSON.stringify({ type: "chooseFiles", id: asked().at(-1)!.id, files: ["report.pdf"] }));
+      await tick();
+      assert.equal(given().length, 0, "nor can control that has ended still answer");
+    } finally {
+      ws.close();
+      own.browsers.releaseControl(id);
+    }
+  });
+
+  it("never asks somebody who is only watching for a file", async () => {
+    resetFakeCdp();
+    const { ws, seen } = await openSocket("watch");
+    try {
+      emitFakeEvent("Page.fileChooserOpened", { mode: "selectSingle", backendNodeId: 7 });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(!fakeCdpCalls.some((c) => c.method === "Page.setInterceptFileChooserDialog" && c.params.enabled));
+      assert.equal(seen.filter((m) => m.type === "chooser").length, 0);
+    } finally {
+      ws.close();
     }
   });
 

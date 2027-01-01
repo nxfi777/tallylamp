@@ -50,6 +50,7 @@ import { captureScreenshot } from "./cdp.js";
 import { cookieSerialize, readCookie, wwwAuthenticate, startSseKeepalive } from "./http-util.js";
 import { removeSiteAccess, reportSiteAccess } from "./site-access.js";
 import { exportInstance } from "./transfer.js";
+import { mountFilesApi } from "./files-api.js";
 
 declare global {
   namespace Express {
@@ -241,6 +242,7 @@ export function mountApi(app: Express, browsers: BrowserManager): void {
   const api = app;
 
   api.use("/api/v1", requireAuth, csrf);
+  mountFilesApi(api, browsers, requireAdmin);
 
   api.get("/api/v1/workers", requireAdmin, (_req, res) => {
     res.json({ workers: browsers.workers.list(), release: config.release, placement: config.placement });

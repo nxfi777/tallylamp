@@ -1,4 +1,4 @@
-import { mkdirSync, existsSync } from "node:fs";
+import { mkdirSync, existsSync, rmSync } from "node:fs";
 import { cp, rm } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
@@ -23,6 +23,9 @@ import { dialTunnel, dropTunnelsFor } from "./tunnels.js";
 import { dialGateway, gatewayBrief, gatewayExists } from "./gateways.js";
 import { startFakeChrome } from "./fake-chrome.js";
 import { startLinkedRuntime } from "./linked-cdp.js";
+import { Files } from "./files.js";
+import { checkStorage } from "./storage.js";
+import { uploadStaging } from "./worker.js";
 import { dropLinksFor, linkedAllows, linkView, liveLink } from "./linked.js";
 import { accessAllows, activeGrant, grantAccess, grantsFor, isPermanent, type GrantAccess } from "./lending.js";
 import { dropGuestsFor, guestIdFromController, guestLeaseEnd, noteGuestControlEnded, startGuestCooldown } from "./guests.js";
@@ -155,7 +158,7 @@ export class BrowserManager {
     this.assertNoExport();
     if (this.shuttingDown) throw Err.browserUnavailable("tallylamp is shutting down");
     if (this.creating.size || this.starting.size || this.profileSaves.size || this.savingSeeds.size || this.moving.size ||
-        this.stopping.size || this.deleting.size || this.unhealthy.size || this.snapshotCleanup.size || this.reaping) {
+        this.stopping.size || this.deleting.size || this.unhealthy.size || this.snapshotCleanup.size || this.reaping || this.files.arriving()) {
       throw Err.browserUnavailable("browsers or saved profiles are busy; retry export when their current operations finish");
     }
     const selected = [...new Set(ids)].map(id => this.row(id)).filter(row => row.kind === "managed");
@@ -180,10 +183,12 @@ export class BrowserManager {
   }
   readonly capacity: Capacity;
   readonly workers: Workers;
+  readonly files: Files;
 
   constructor() {
     this.capacity = new Capacity(this);
     this.workers = new Workers(this);
+    this.files = new Files(this);
     // A control viewer restores the window itself when it is still connected. This covers the
     // path where it is not: the operator closes the dashboard tab and the 90-second lease
     // simply lapses, which would otherwise leave the agent on a window the human had resized.
@@ -350,6 +355,11 @@ export class BrowserManager {
   /** A listener in this process standing in for Chrome (the test fake, a linked browser's shim). */
   isShim(id: string): boolean {
     return this.shimClosers.has(id);
+  }
+
+  /** Its folder is being copied or deleted, so nothing may be added to it now. */
+  relocating(id: string): boolean {
+    return this.moving.has(id) || this.exporting.has(id) || this.deleting.has(id);
   }
 
   /** Mid-start, mid-save or mid-restart: not something to stop underneath. */
@@ -922,6 +932,7 @@ export class BrowserManager {
     if (this.starting.has(id) || this.profileSaves.has(id)) {
       throw Err.browserUnavailable("this browser is starting or saving its profile; move it when that finishes");
     }
+    if (this.files.arriving(id)) throw Err.browserUnavailable("a file is being added to this browser; move it when that finishes");
     const hostName = (w: string | null) => {
       if (!w) return "the main instance";
       try {
@@ -1072,7 +1083,7 @@ export class BrowserManager {
                 `${row.name} is a linked browser and it is offline. Ask its owner to open it and check the Tallylamp extension says Connected.`,
               );
             }
-            const shim = await startLinkedRuntime(peer);
+            const shim = await startLinkedRuntime(peer, { attachment: (standIn) => this.files.attachment(id, standIn) });
             this.shimClosers.set(id, shim.close);
             return shim.runtime;
           })()
@@ -1209,6 +1220,10 @@ export class BrowserManager {
     }
     this.unhealthy.delete(id);
     this.abortedNavs.delete(id);
+    // Copies made for its pages to upload (files.ts). The Chrome that could still read them is
+    // gone. Without waiting: a guest watching has to hear of a deletion before its view fails.
+    try { rmSync(uploadStaging(id), { recursive: true, force: true }); }
+    catch (e) { log.warn("could not remove upload copies", { id, error: (e as Error).message }); }
     await this.closeProxy(id);
     this.setStatus(id, "stopped");
     hub.emitEvent("browser.stopped", {}, id);
@@ -1245,6 +1260,7 @@ export class BrowserManager {
     dropLinksFor(id, "browser deleted");
     // Before the lease row goes, so a guest viewer told to close finds nothing left to hold.
     dropGuestsFor(id);
+    await this.files.forget(id);
     getDb().prepare(`DELETE FROM browser_links WHERE browser_id = ?`).run(id);
     getDb().prepare(`DELETE FROM control_leases WHERE browser_id = ?`).run(id);
     getDb().prepare(`DELETE FROM activity_events WHERE browser_id = ?`).run(id);
@@ -1717,6 +1733,8 @@ export class BrowserManager {
     for (const r of rows) {
       if (existsSync(r.profile_path)) clearSingletonLocks(r.profile_path);
     }
+    await this.files.tidy();
+    void checkStorage();
     log.info("recovered browser records", { count: rows.length });
   }
 
@@ -1804,6 +1822,7 @@ export class BrowserManager {
                 continue;
               }
             }
+            await this.files.forget(id);
             await this.removeBrowserFiles(id, row.profile_path);
             getDb().prepare(`DELETE FROM browser_tunnels WHERE browser_id = ?`).run(id);
             deleteSiteAccessForBrowser(id);
@@ -1915,7 +1934,9 @@ export class BrowserManager {
   }
 
   protected async copyProfile(source: string, destination: string): Promise<void> {
-    await cp(source, destination, { recursive: true, filter: file => !["SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"].includes(path.basename(file)) });
+    // Up to 0.14.1 this is where downloads went (chrome.ts). They are one browser's files, not a login to copy.
+    const downloads = path.join(source, "Downloads");
+    await cp(source, destination, { recursive: true, filter: file => file !== downloads && !["SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"].includes(path.basename(file)) });
   }
 
   linkedProfile(browserId: string): { id: string; name: string } | null {

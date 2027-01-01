@@ -1,6 +1,7 @@
 import http from "node:http";
 import { randomBytes } from "node:crypto";
 import type { EventEmitter } from "node:events";
+import type { Readable } from "node:stream";
 import { WebSocketServer, WebSocket } from "ws";
 import type { ChromeRuntime } from "./chrome.js";
 import { log } from "./log.js";
@@ -33,6 +34,9 @@ import { log } from "./log.js";
  *    Puppeteer's connect() blocks until every announced target is attached or filtered, so
  *    announcing a tab that then refuses the debugger (chrome://, the Web Store) would hang
  *    every client forever.
+ *  - DOM.setFileInputFiles names files on the browser's own disk, which the extension refuses
+ *    and should. A file that was sent to this browser is on this side, so its contents go to
+ *    the page in pieces and the page's file input is given a file made from them.
  */
 
 export type TargetInfo = {
@@ -61,6 +65,9 @@ export interface LinkPeer extends EventEmitter {
   call(method: string, params: Record<string, unknown>): Promise<unknown>;
 }
 
+/** A file that was sent to this browser, as a page gets it. */
+export type Attachment = { name: string; type: string; open: () => Promise<Readable> };
+
 type CdpRequest = { id: number; method: string; params?: Record<string, unknown>; sessionId?: string };
 /** `children`: this session asked for auto-attach, so the tab's child frames are announced to it. */
 type Session = { tabId: number; level: "tab" | "page"; parent?: string; children?: boolean };
@@ -79,6 +86,26 @@ const ASKED_FOR = new Set(["Runtime", "Log", "Audits", "Network", "Debugger"]);
 const SCRIPTS_MAX = 2000;
 /** An inline source map is the map itself, up to megabytes. Without it a trace names the served file. */
 const SOURCE_MAP_URL_MAX = 4096;
+
+/** How much of a file goes to the page in one call. It travels as base64, a third larger. */
+const ATTACH_BYTES = 1_572_864;
+const ATTACH_HOLD = "function () { return []; }";
+const ATTACH_PART = `function (i, b64) {
+  const raw = atob(b64);
+  const part = new Uint8Array(raw.length);
+  for (let n = 0; n < raw.length; n++) part[n] = raw.charCodeAt(n);
+  (this[i] ??= []).push(part);
+}`;
+/** What Chrome does when a person picks files, as near as a page can tell. */
+const ATTACH_DONE = `function (held, about) {
+  if (this.type !== "file" || !("files" in this)) throw new Error("Node is not a file input element");
+  if (about.length > 1 && !this.multiple) throw new Error("Non-multiple file input can only accept single file");
+  const picked = new DataTransfer();
+  about.forEach((f, i) => picked.items.add(new File(held[i] ?? [], f.name, { type: f.type })));
+  this.files = picked.files;
+  this.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  this.dispatchEvent(new Event("change", { bubbles: true }));
+}`;
 
 const tabTargetId = (tabId: number) => `tab-${tabId}`;
 
@@ -146,7 +173,11 @@ class Front {
   }
 }
 
-export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRuntime; close: () => Promise<void> }> {
+export function startLinkedRuntime(
+  peer: LinkPeer,
+  /** `attachment`: the file a path stands for, or null when it is only a path (files.ts). */
+  opts: { attachment?: (path: string) => Promise<Attachment | null> } = {},
+): Promise<{ runtime: ChromeRuntime; close: () => Promise<void> }> {
   const fronts = new Set<Front>();
   // Real child session id -> the tab whose debugger attachment it lives under.
   const childTab = new Map<string, number>();
@@ -216,6 +247,55 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
     if (domain === "Debugger") say("Debugger.scriptParsed", known?.scripts);
   };
 
+  type Run = (method: string, params: Record<string, unknown>, attached?: string) => Promise<Record<string, any>>;
+
+  /** The files these paths stand for, or null when any of them is a path on the person's computer. */
+  const standIns = async (paths: unknown): Promise<Attachment[] | null> => {
+    const found: Attachment[] = [];
+    for (const p of Array.isArray(paths) ? paths : []) {
+      const file = await opts.attachment?.(String(p));
+      if (!file) return null;
+      found.push(file);
+    }
+    return found.length ? found : null;
+  };
+
+  /** Hand files to a page's file input. One piece at a time, so a large one is never all in memory here. */
+  const attachFiles = async (run: Run, at: Record<string, unknown>, files: Attachment[]): Promise<void> => {
+    const on = async (objectId: unknown, functionDeclaration: string, args: unknown[], more: Record<string, unknown> = {}, attached?: string) => {
+      const res = await run("Runtime.callFunctionOn", { objectId, functionDeclaration, arguments: args, ...more }, attached);
+      const thrown = res.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
+      if (thrown) throw new Refused((thrown.exception?.description ?? thrown.text ?? "the page refused the file").split("\n")[0]!.replace(/^Error: /, ""));
+      return res.result as { objectId?: string };
+    };
+    const { backendNodeId, nodeId } = at;
+    const input = at.objectId ?? (await run("DOM.resolveNode", backendNodeId === undefined ? { nodeId } : { backendNodeId })).object?.objectId;
+    const held = (await on(input, ATTACH_HOLD, [])).objectId;
+    try {
+      for (const [i, file] of files.entries()) {
+        let parts: Buffer[] = [];
+        let size = 0;
+        const flush = async () => {
+          const all = Buffer.concat(parts);
+          for (let n = 0; n < all.length; n += ATTACH_BYTES) {
+            await on(held, ATTACH_PART, [{ value: i }, { value: all.subarray(n, n + ATTACH_BYTES).toString("base64") }], { returnByValue: true });
+          }
+          parts = [];
+          size = 0;
+        };
+        for await (const part of await file.open()) {
+          parts.push(part as Buffer);
+          size += (part as Buffer).length;
+          if (size >= ATTACH_BYTES) await flush();
+        }
+        await flush();
+      }
+      await on(input, ATTACH_DONE, [{ objectId: held }, { value: files.map(({ name, type }) => ({ name, type })) }], { returnByValue: true, userGesture: true }, files[0]!.name);
+    } finally {
+      for (const objectId of at.objectId ? [held] : [held, input]) void run("Runtime.releaseObject", { objectId }).catch(() => undefined);
+    }
+  };
+
   /**
    * Send a command down a tab's one attachment, keeping the domain switches per session.
    *
@@ -224,7 +304,16 @@ export function startLinkedRuntime(peer: LinkPeer): Promise<{ runtime: ChromeRun
    * through only when no other session still has the domain on.
    */
   async function command(front: Front, session: string, tabId: number, child: string | undefined, msg: CdpRequest): Promise<unknown> {
-    const send = () => peer.call("cdp", { tabId, ...(child ? { sessionId: child } : {}), method: msg.method, params: msg.params ?? {} });
+    const run: Run = (method, params, attached) =>
+      peer.call("cdp", { tabId, ...(child ? { sessionId: child } : {}), method, params, ...(attached ? { attached } : {}) }) as Promise<Record<string, any>>;
+    const send = () => run(msg.method, msg.params ?? {});
+    if (msg.method === "DOM.setFileInputFiles") {
+      const files = await standIns(msg.params?.files);
+      if (files) {
+        await attachFiles(run, msg.params!, files);
+        return {};
+      }
+    }
     const [domain, verb] = msg.method.split(".") as [string, string];
     if (verb === "enable") {
       const on = front.switchesOf(session, tabId, child);

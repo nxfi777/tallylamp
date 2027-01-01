@@ -1,6 +1,6 @@
 import { after, afterEach, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { json, startTestServer, type TestCtx } from "./helpers.js";
 import { reportSiteAccess, listSiteAccess } from "../src/site-access.js";
@@ -85,6 +85,22 @@ describe("reusable saved profiles", () => {
     assert.equal(readFileSync(marker(second.id), "utf8"), "original");
     assert.equal(readFileSync(marker(source.id), "utf8"), "original");
     assert.equal(readFileSync(path.join(ctx.browsers.listSeeds().find(s => s.id === seed.id)!.path, "fixture.txt"), "utf8"), "original");
+  });
+
+  it("copies logins and not downloads, which earlier releases kept in the same place", async () => {
+    const source = await create("Had downloads");
+    writeFileSync(marker(source.id), "logins");
+    const download = (profile: string) => path.join(profile, "Downloads", "statement.pdf");
+    const put = (profile: string) => { mkdirSync(path.dirname(download(profile))); writeFileSync(download(profile), "private"); };
+    put(ctx.browsers.row(source.id).profile_path);
+    const saved = await ctx.browsers.snapshotSeed(source.id, "Logins only", admin);
+    assert.equal(existsSync(download(saved.path)), false);
+    assert.ok(existsSync(download(ctx.browsers.row(source.id).profile_path)), "the browser still has them, for its next start to bring over");
+
+    put(saved.path); // as in one that an earlier release saved
+    const copy = await create("Made from it", saved.id);
+    assert.equal(readFileSync(marker(copy.id), "utf8"), "logins");
+    assert.equal(existsSync(path.dirname(download(ctx.browsers.row(copy.id).profile_path))), false);
   });
 
   it("refreshes site observations before a running browser is snapshotted", async () => {

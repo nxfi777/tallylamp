@@ -51,6 +51,13 @@ resizes it to the available screen area. The streamed image can be encoded at a
 smaller resolution to save bandwidth; input coordinates are mapped back to the
 remote window so clicks still land on the intended element.
 
+### Files
+
+What a page downloads appears on the browser's **Files** tab, where you can save it
+or make a link for somebody else. To send a file in, drop it anywhere on the
+browser's page. When a page asks for a file while you have control, you choose one
+from your own computer. See [files](files.md).
+
 On mobile, you can view the fleet and browser status, watch, start or stop a
 browser, and return control. The first release does not aim to provide a full
 remote desktop experience on a phone.

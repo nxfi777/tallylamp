@@ -49,6 +49,8 @@ sites where you need to sign in yourself.
   request at **read**, and it can see pages but not click, type or navigate.
 - Let two or more agents work in one browser at the same time, each in its own
   tab. This works in a [linked browser](docs/linked-browsers.md) too.
+- Get what a page downloaded, share it with a link, or
+  [send a file](#send-and-share-files) for a page to upload.
 
 Chrome runs in headed mode, not headless mode. Emulation changes selected browser
 settings for testing; it does not make an agent behave like a person. Sites may
@@ -189,6 +191,16 @@ recorded in the audit log under their name. A guest can use every login saved in
 that browser, so share one that holds only what they need. See
 [guest links](docs/guest-access.md).
 
+### Send and share files
+
+What a page downloads appears on the browser's **Files** tab. **Get link** makes a link
+that anyone can download it with, for a day unless you choose otherwise. To send a file
+in, drop it on the browser's page. Agents have tools for both.
+
+Nothing needs setting up. Downloads leave your host, though, and most hosts charge for
+that. Connect a Cloudflare R2 or Railway bucket under **Settings → Files** and a shared
+file leaves it once, however often it is downloaded. See [files](docs/files.md).
+
 ### Let an agent use one of your browsers
 
 An agent can ask for a browser you own. The request shows up on **Requests** with
@@ -258,7 +270,7 @@ To install an extension:
 Persistent browsers keep installed extensions and their settings. **Disable
 extensions** skips loading them on the next start; it does not uninstall them.
 A copied profile brings its extensions with it, and new browsers load them by
-default. There is no upload API.
+default. Extensions cannot be uploaded through the API.
 
 Agents cannot turn extension support on. To let the owning agent use popups,
 turn on **Allow agent control**. That is a second permission. It gives the

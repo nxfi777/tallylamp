@@ -5,6 +5,7 @@ import { config, trustedOrigins } from "./config.js";
 import { AGENT_SCOPES, authenticateBearer, parseBearer } from "./auth.js";
 import { Err } from "./errors.js";
 import { errorHandler, mountApi, authFromRequest } from "./api.js";
+import { mountFileAddresses } from "./files-api.js";
 import { mountGuest } from "./guest-api.js";
 /** Structural, so this module never imports the MCP SDK. */
 export type McpHandler = {
@@ -38,6 +39,7 @@ export function createApp(browsers: BrowserManager, mcp: McpHandler): express.Ex
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", config.trustProxy ? 1 : false);
+  mountFileAddresses(app, browsers);
   app.use(express.json({ limit: "1mb" }));
   app.use(express.urlencoded({ extended: false }));
 

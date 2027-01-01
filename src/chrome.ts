@@ -1,12 +1,13 @@
 import { spawn, type ChildProcess, execFile } from "node:child_process";
 import { createConnection } from "node:net";
-import { mkdirSync, rmSync, existsSync, writeFileSync } from "node:fs";
-import { mkdtemp } from "node:fs/promises";
+import { mkdirSync, readFileSync, renameSync, rmSync, existsSync, writeFileSync } from "node:fs";
+import { mkdtemp, rmdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket from "ws";
 import { config } from "./config.js";
+import { mergeFolder } from "./folder.js";
 import { allowedCpus } from "./host-limits.js";
 import { log } from "./log.js";
 
@@ -207,6 +208,38 @@ export function clearSingletonLocks(profile: string): void {
   }
 }
 
+/**
+ * Make a browser save its pages' downloads in the folder that is its files (folder.ts), and open
+ * its own file windows there. Chrome takes this from the profile and from nowhere else: there is
+ * no flag for it. Up to 0.14.1 one was passed all the same, which did nothing, and downloads
+ * went to $HOME/Downloads. That is inside the profile here, so what is there is brought over.
+ */
+export async function keepDownloadsIn(downloadDir: string, profileDir: string): Promise<void> {
+  try {
+    const before = path.join(profileDir, "Downloads");
+    if (existsSync(before)) {
+      await mergeFolder(before, downloadDir);
+      // Stays while there is an unfinished download in it, which Chrome may yet go on with.
+      await rmdir(before).catch(() => undefined);
+    }
+    const file = path.join(profileDir, "Default", "Preferences");
+    const text = existsSync(file) ? readFileSync(file, "utf8") : "{}";
+    // Numbers go back as they were written. Chrome drops a preference whose 1.0 has become a 1.
+    const keep = (_key: string, value: unknown, at: { source: string }) =>
+      (typeof value === "number" ? (JSON as unknown as { rawJSON: (s: string) => unknown }).rawJSON(at.source) : value);
+    const prefs = JSON.parse(text, keep as (key: string, value: unknown) => unknown) as Record<string, Record<string, unknown> | undefined>;
+    const wanted = [["download", "default_directory"], ["savefile", "default_directory"], ["selectfile", "last_directory"]] as const;
+    if (wanted.every(([group, key]) => prefs[group]?.[key] === downloadDir)) return;
+    for (const [group, key] of wanted) prefs[group] = { ...prefs[group], [key]: downloadDir };
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(`${file}.new`, JSON.stringify(prefs), { mode: 0o600 });
+    renameSync(`${file}.new`, file);
+  } catch (e) {
+    // The browser still works. Its downloads only go where Files does not look.
+    log.warn("could not set where this browser saves its downloads", { error: (e as Error).message });
+  }
+}
+
 export async function launchChrome(opts: {
   extensionsEnabled?: boolean;
   profileDir: string;
@@ -218,6 +251,8 @@ export async function launchChrome(opts: {
   mkdirSync(opts.profileDir, { recursive: true });
   mkdirSync(opts.downloadDir, { recursive: true });
   clearSingletonLocks(opts.profileDir);
+  const isNew = !existsSync(path.join(opts.profileDir, "Default", "Preferences"));
+  await keepDownloadsIn(path.resolve(opts.downloadDir), opts.profileDir);
 
   const cdpPort = await allocatePort();
   const sandbox = decideSandbox();
@@ -261,7 +296,6 @@ export async function launchChrome(opts: {
     "--remote-allow-origins=*",
     `--user-data-dir=${opts.profileDir}`,
     `--disk-cache-dir=${path.join(opts.profileDir, "Cache")}`,
-    `--download-default-directory=${opts.downloadDir}`,
     "--no-first-run",
     "--no-default-browser-check",
     // Reopen saved tabs and session cookies rather than making a kept profile
@@ -296,7 +330,7 @@ export async function launchChrome(opts: {
     // HTTP proxies do not carry UDP. Do not let QUIC/WebRTC silently use a direct route.
     args.push("--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
   }
-  if (!existsSync(path.join(opts.profileDir, "Default", "Preferences"))) args.push("about:blank");
+  if (isNew) args.push("about:blank");
 
   const env = sanitizedChromeEnv({
     HOME: opts.profileDir,

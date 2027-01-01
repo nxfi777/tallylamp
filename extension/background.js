@@ -17,13 +17,16 @@ const PROTOCOL = "1.3";
 const PING_MS = 20_000; // Also what keeps this worker alive: socket traffic resets its idle timer.
 const CONNECT_TIMEOUT_MS = 10_000;
 const PONG_TIMEOUT_MS = 10_000;
+const ANSWER_TIMEOUT_MS = 20_000;
 const OFFLINE_GRACE_MS = 60_000;
 const BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const GROUP_TITLE = "Tallylamp";
-// The toolbar badge: the shared-tab count on the same red as the panel's on-air card, and "!" on
-// amber while those tabs are about to be handed back. White text reads on both.
+// The toolbar badge: the shared-tab count on the same red as the panel's on-air card, "!" on
+// amber while those tabs are about to be handed back, and with nothing shared an arrow and the
+// number of files waiting here, on green. White text reads on all three.
 const BADGE_LIVE = "#dc2626";
 const BADGE_OFFLINE = "#b45309";
+const BADGE_FILES = "#15803d";
 const ACTIVITY_KEEP = 6; // Lines of "what was just done" kept per shared tab.
 const ACTIVITY_MERGE_MS = 4_000; // Keystrokes and clicks this close together read as one line.
 const ACTIVITY_PUBLISH_MS = 500; // Typing would otherwise repaint the panel on every key.
@@ -43,6 +46,9 @@ let sharedOnce = false; // The panel walks a first share through its steps, and 
 let groupShares = true; // Dragging a tab into the Tallylamp group shares it. The person can turn this off.
 let releaseAt = null; // When shared tabs are handed back if the server stays unreachable.
 let pingTimer, retryTimer, graceTimer, pollTimer;
+let files = null; // Sent to this computer and not saved yet, newest first. Null while the server can't say, or is too old to.
+const asked = new Map(); // What the person asked the server for, by number, until it answers.
+let asks = 0;
 /** tabId -> { tabId, info: {targetId,url,title}, sites: string[] | null, byAgent: boolean, since: number, activity: [] } */
 const shared = new Map();
 
@@ -75,6 +81,7 @@ function snapshot() {
     releaseAt,
     sharedOnce,
     groupShares,
+    files,
   };
 }
 
@@ -97,18 +104,18 @@ function changed() {
   Promise.resolve().then(() => {
     publicationPending = false;
     const away = shared.size > 0 && link === "offline";
-    const badge = `${shared.size}:${away}`;
+    const waiting = files?.length ?? 0;
+    const badge = `${shared.size}:${away}:${waiting}`;
     if (badgeState !== badge) {
       const tabs = `${shared.size} tab${shared.size === 1 ? "" : "s"}`;
-      chrome.action.setBadgeText({ text: away ? "!" : shared.size ? String(shared.size) : "" });
-      if (shared.size) {
-        chrome.action.setBadgeBackgroundColor({ color: away ? BADGE_OFFLINE : BADGE_LIVE });
+      chrome.action.setBadgeText({ text: away ? "!" : shared.size ? String(shared.size) : waiting ? `↓${waiting}` : "" });
+      if (shared.size || waiting) {
+        chrome.action.setBadgeBackgroundColor({ color: away ? BADGE_OFFLINE : shared.size ? BADGE_LIVE : BADGE_FILES });
         chrome.action.setBadgeTextColor?.({ color: "#ffffff" });
       }
-      chrome.action.setTitle({
-        title: away ? `Tallylamp Link: can't reach ${serverHost()}. Your ${tabs} will be handed back if it stays unreachable`
-          : shared.size ? `Tallylamp Link: sharing ${tabs} with your agent` : "Tallylamp Link",
-      });
+      const doing = away ? `can't reach ${serverHost()}. Your ${tabs} will be handed back if it stays unreachable`
+        : [shared.size ? `sharing ${tabs} with your agent` : null, waiting ? `${waiting === 1 ? "a file is" : `${waiting} files are`} waiting for you` : null].filter(Boolean).join(", and ");
+      chrome.action.setTitle({ title: `Tallylamp Link${doing ? `: ${doing}` : ""}` });
       badgeState = badge;
     }
     const persisted = { shared: [...shared.values()].map(({ tabId, sites, byAgent, since }) => ({ tabId, sites, byAgent, since })), releaseAt };
@@ -233,6 +240,7 @@ async function unpair(message = null) {
   const old = ws;
   ws = null;
   old?.close();
+  lostServer();
   conn = null;
   releaseAt = null;
   link = "unpaired";
@@ -247,6 +255,28 @@ async function unpair(message = null) {
 
 function send(msg) {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+/** Ask the server for something about files: where one goes, or where one can be had. */
+function askServer(method, params) {
+  return new Promise((resolve, reject) => {
+    if (!files) return reject(new Error("Not connected to your server right now."));
+    const ask = ++asks;
+    const settle = (fn) => (value) => {
+      clearTimeout(timer);
+      asked.delete(ask);
+      fn(value);
+    };
+    const timer = setTimeout(() => settle(reject)(new Error("Your server didn't answer. Try again.")), ANSWER_TIMEOUT_MS);
+    asked.set(ask, { resolve: settle(resolve), reject: settle(reject) });
+    send({ ask, method, params });
+  });
+}
+
+/** No answers come from a server that is gone, and what waits there can't be had until it is back. */
+function lostServer() {
+  files = null;
+  for (const question of [...asked.values()]) question.reject(new Error("The connection to your server dropped. Try again."));
 }
 
 const wire = (t) => ({ tabId: t.tabId, info: { targetId: t.info.targetId, type: "page", url: t.info.url, title: t.info.title, browserContextId: t.info.browserContextId } });
@@ -283,6 +313,7 @@ function connect() {
     ws = null;
     clearInterval(pingTimer);
     socket.close();
+    lostServer();
     if (!conn) return;
     if (!welcomed && /revoked/.test(ev.reason ?? "")) return void unpair("This browser was disconnected from the Tallylamp dashboard.");
     link = "offline";
@@ -294,7 +325,7 @@ function connect() {
     if (ws !== socket) return;
     const version = navigator.userAgent.match(/Chrom(?:e|ium)\/([\d.]+)/)?.[1] ?? "";
     // The token goes in the first frame, not the URL, so it never lands in an access log.
-    socket.send(JSON.stringify({ event: "hello", token: conn.token, product: `Chrome/${version}`, userAgent: navigator.userAgent, tabs: [...shared.values()].map(wire) }));
+    socket.send(JSON.stringify({ event: "hello", token: conn.token, product: `Chrome/${version}`, userAgent: navigator.userAgent, files: true, tabs: [...shared.values()].map(wire) }));
   };
   socket.onmessage = (ev) => {
     if (ws !== socket) return;
@@ -323,6 +354,16 @@ function connect() {
     }
     if (msg.event === "pong") {
       clearTimeout(pongTimer);
+      return;
+    }
+    if (msg.event === "files" && Array.isArray(msg.waiting)) {
+      files = msg.waiting.map(({ id, name, size, from }) => ({ id: String(id), name: String(name), size: Number(size) || 0, from: from ? String(from) : null }));
+      return changed();
+    }
+    if (msg.event === "answer") {
+      const question = asked.get(msg.ask);
+      if (typeof msg.error === "string") question?.reject(new Error(msg.error));
+      else question?.resolve(msg.result ?? {});
       return;
     }
     if (welcomed && typeof msg.id === "number" && typeof msg.method === "string") {
@@ -361,7 +402,9 @@ async function handle(method, params) {
       }
     }
     const target = sessionId ? { tabId: tab.tabId, sessionId } : { tabId: tab.tabId };
-    noteActivity(tab, String(params.method), verdict.params ?? {});
+    // A file sent to this browser reaches a page as a script's work, so the server says so.
+    if (params.attached) noteActivity(tab, "DOM.setFileInputFiles", {});
+    else noteActivity(tab, String(params.method), verdict.params ?? {});
     return chrome.debugger.sendCommand(target, String(params.method), verdict.params);
   }
   if (method === "tabs.create") {
@@ -808,6 +851,10 @@ const actions = {
   // The fixes, and what the Chrome flag that lifts the rule costs, are too long for the panel.
   openFrameHelp: async () => chrome.tabs.create({ url: FRAME_HELP }),
   unpair: () => unpair(),
+  // The file itself goes between the panel and the address the server answers with.
+  sendFile: ({ name, size }) => askServer("files.send", { name, size }),
+  saveFile: ({ id }) => askServer("files.save", { id }),
+  dismissFile: ({ id }) => askServer("files.dismiss", { id }),
 };
 
 // The keyboard shortcut (Alt+Shift+S unless the person changed it in chrome://extensions/shortcuts)
@@ -835,7 +882,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (!action) return false;
   ready
     .then(() => action(msg))
-    .then(() => reply({ ok: true, state: snapshot() }), (e) => reply({ ok: false, error: String(e?.message ?? e), state: snapshot() }));
+    .then((result) => reply({ ok: true, result, state: snapshot() }), (e) => reply({ ok: false, error: String(e?.message ?? e), state: snapshot() }));
   return true;
 });
 

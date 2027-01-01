@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
-import { sha256 } from "./auth.js";
+import { adminPrincipal, sha256 } from "./auth.js";
 import { config, trustedOrigins } from "./config.js";
 import { getDb, nowIso } from "./db.js";
 import { CdpClient } from "./cdp.js";
 import { readPidLimit } from "./host-limits.js";
 import type { BrowserManager } from "./browsers.js";
+import { AppError } from "./errors.js";
 import { log } from "./log.js";
 import { hub } from "./events.js";
 import { parseSize } from "./chrome.js";
@@ -499,6 +500,9 @@ async function runViewer(
   let cursorBusy = false;
   let lastCursorAt = 0;
   let lastCursor = "";
+  /** A page's "choose a file", until the operator has answered it (takeChoosers). */
+  let chooser: { id: number; session: string; node: number; multiple: boolean } | null = null;
+  let choosersSeen = 0;
   let released: ((ev: unknown) => void) | undefined;
   /** Guest sockets only: closes the socket the moment the grant or the lease behind it ends. */
   let guestGuard: ((ev: unknown) => void) | undefined;
@@ -1149,6 +1153,39 @@ async function runViewer(
     };
 
     /**
+     * "Choose a file" opens a window of the operating system's, on a screen this view does not
+     * show. So while an administrator has control, a page asking for a file asks the dashboard
+     * (files.ts), from the tab shown and from any frame in it: one from another site is a target
+     * of its own. Off again with the lease, since an agent's bridge answers for itself. Never on
+     * a linked browser, whose windows open in front of the person using it.
+     */
+    const takeChoosers = async (on: boolean, sid = pageSession): Promise<void> => {
+      if (!sid || guest) return;
+      try {
+        if (browsers.row(browserId).kind === "linked") return;
+        await cdp!.send("Page.setInterceptFileChooserDialog", { enabled: on }, sid);
+        await cdp!.send("Target.setAutoAttach", { autoAttach: on, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: "iframe" }] }, sid);
+      } catch {
+        /* the tab has gone, or the browser has */
+      }
+    };
+
+    const askForFile = async (params: Record<string, unknown>, session: string | undefined): Promise<void> => {
+      if (!session || guest || !holdsLease()) return;
+      if (typeof params.backendNodeId !== "number") {
+        // showOpenFilePicker, which has no input to put a file in. The page has been told "cancelled".
+        send({ type: "notice", message: "This page opens files in a way that only works in Full browser. Switch to it and try again." });
+        return;
+      }
+      const mine = { id: ++choosersSeen, session, node: params.backendNodeId, multiple: params.mode === "selectMultiple" };
+      chooser = mine;
+      const { node } = (await cdp!.send("DOM.describeNode", { backendNodeId: mine.node }, session).catch(() => ({}))) as { node?: { attributes?: string[] } };
+      const attributes = node?.attributes ?? [];
+      const accept = attributes.find((_, i) => i % 2 === 1 && attributes[i - 1] === "accept") ?? "";
+      if (chooser === mine) send({ type: "chooser", id: mine.id, multiple: mine.multiple, accept });
+    };
+
+    /**
      * Strip the start page from one tab. Idempotent and safe on a tab that has since navigated
      * — the removal script simply finds nothing — so it is always worth attempting rather than
      * tracking whether a navigation actually committed.
@@ -1220,6 +1257,8 @@ async function runViewer(
       // session, so the agent's clicks would be lost while somebody looks on, and nothing would say
       // so. What a watcher sends is refused further down.
       await cdp!.send("Page.enable", {}, sid);
+      chooser = null;
+      if (holdsLease()) await takeChoosers(true, sid);
       await startCast(sid);
       if (!castPaused) await primeFrame(sid, my);
       pushTabs();
@@ -1261,6 +1300,15 @@ async function runViewer(
           void cdp!.send("Target.closeTarget", { targetId: extra }).catch(() => closing.delete(extra));
           send({ type: "notice", message: "Close a tab before opening another." });
         }
+        return;
+      }
+      if (method === "Target.attachedToTarget") {
+        const frame = params.sessionId as string;
+        if ((params.targetInfo as TargetRow | undefined)?.type === "iframe") void cdp!.send("Page.enable", {}, frame).then(() => takeChoosers(true, frame)).catch(noop);
+        return;
+      }
+      if (method === "Page.fileChooserOpened") {
+        void askForFile(params, evSession ?? pageSession);
         return;
       }
       if (method === "Target.targetCrashed" && params.targetId === activeTargetId) {
@@ -1482,6 +1530,8 @@ async function runViewer(
 
     released = (ev) => {
       if ((ev as { type?: string }).type !== "control.released") return;
+      chooser = null;
+      void takeChoosers(false);
       void hideStartPage(pageSession, activeTargetId);
       void restore();
     };
@@ -1585,7 +1635,10 @@ async function runViewer(
           boundLease = msg.leaseToken;
           // The client heartbeats on open and every 15s after. Only the first one can have
           // anything to do; dressActiveTab is a no-op once the tab is dressed or has navigated.
-          if (firstBind) void dressActiveTab().catch(noop);
+          if (firstBind) {
+            void dressActiveTab().catch(noop);
+            void takeChoosers(true);
+          }
         } catch {
           send({ type: "error", message: "lease expired" });
         }
@@ -1770,6 +1823,22 @@ async function runViewer(
             log.warn("viewer selectTab failed", { error: (e as Error).message });
           } finally {
             switching = false;
+          }
+        })();
+        return;
+      }
+      if (msg.type === "chooseFiles") {
+        const asked = chooser;
+        if (!asked || msg.id !== asked.id || !Array.isArray(msg.files)) return;
+        chooser = null;
+        const names = msg.files.filter((f): f is string => typeof f === "string").slice(0, asked.multiple ? 50 : 1);
+        if (!names.length) return;
+        void (async () => {
+          try {
+            const files = await Promise.all(names.map((name) => browsers.files.forUpload(adminPrincipal(), browserId, name)));
+            await cdp!.send("DOM.setFileInputFiles", { files, backendNodeId: asked.node }, asked.session);
+          } catch (e) {
+            send({ type: "notice", message: e instanceof AppError ? e.message : "The page is no longer asking for that file." });
           }
         })();
         return;

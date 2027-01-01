@@ -30,6 +30,10 @@
   proxy failure. Proxy credentials must not reach public views, logs, or Chrome
   arguments. Settings belong to the browser, not its profile template; edits
   require a stopped browser and owner/admin permission. See [proxies](proxies.md).
+- `node scripts/files-e2e.mjs` sends, downloads and shares files with a real hosted
+  Chrome and the real dashboard, and `node scripts/linked-e2e.mjs` drives the real
+  extension. They need Chrome and are not part of `npm test`. Run the first after
+  changing files or the live view, and the second after changing linked browsers.
 - Never call `Input.setIgnoreInputEvents` from the viewer. Chrome applies it to every
   DevTools session, so an agent's clicks are lost while somebody watches.
 - `TALLYLAMP_FAKE_CHROME=1` is for tests. Do not ship it.

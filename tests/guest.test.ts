@@ -615,6 +615,25 @@ describe("guest links", () => {
       assert.ok(audits("control.forced").length > 0);
     });
 
+    it("never asks a guest for a file, so a link cannot reach the browser's files", async () => {
+      const r = await guest(cookie, "/control", "POST", {});
+      const lease = (r.body as { browser: { control: { leaseToken: string } } }).browser.control.leaseToken;
+      const t = await guestTicket(cookie, "control");
+      resetFakeCdp();
+      const sock = await tryOpen(viewUrl(A, t.ticket), ctx.url);
+      try {
+        sock.ws!.send(JSON.stringify({ type: "heartbeat", leaseToken: lease }));
+        await sleep(300);
+        emitFakeEvent("Page.fileChooserOpened", { mode: "selectSingle", backendNodeId: 7 });
+        sock.ws!.send(JSON.stringify({ type: "chooseFiles", id: 1, files: ["report.pdf"] }));
+        await sleep(100);
+        assert.ok(!sock.seen.some((m) => m.type === "chooser"));
+        assert.ok(!fakeCdpCalls.some((c) => ["Page.setInterceptFileChooserDialog", "DOM.setFileInputFiles"].includes(c.method)));
+      } finally {
+        sock.ws!.close();
+      }
+    });
+
     it("keeps navigation and tabs inside the link's allowance", async () => {
       const t = await guestTicket(cookie, "watch");
       const watch = await tryOpen(viewUrl(A, t.ticket), ctx.url);

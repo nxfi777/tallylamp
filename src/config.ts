@@ -333,6 +333,15 @@ export const config = {
     return { width, height };
   },
   get home() { return process.env.HOME || homedir(); },
+  /** A bucket to hand shared files out from, when the environment names one (storage.ts). */
+  get bucketEnv() {
+    return {
+      endpoint: str("TALLYLAMP_S3_ENDPOINT", ""),
+      name: str("TALLYLAMP_S3_BUCKET", ""),
+      accessKeyId: str("TALLYLAMP_S3_ACCESS_KEY_ID", ""),
+      secretAccessKey: str("TALLYLAMP_S3_SECRET_ACCESS_KEY", ""),
+    };
+  },
   version: "0.1.0",
 };
 
@@ -342,6 +351,11 @@ export function profileDir(browserId: string): string {
 
 export function downloadDir(browserId: string): string {
   return path.join(config.dataDir, "downloads", browserId);
+}
+
+/** Files for linked browsers, which have no folder here, and every upload until all of it has arrived. */
+export function filesDir(): string {
+  return path.join(config.dataDir, "files");
 }
 
 export function seedDir(seedId: string): string {

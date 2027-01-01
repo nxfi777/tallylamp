@@ -38,6 +38,7 @@ import {
   type GrantAccess,
   type RequestRow,
 } from "./lending.js";
+import { callFileTool, FILE_INSTRUCTIONS, FILE_TOOLS, pathHint, uploadPaths, UPLOAD_NOTE } from "./mcp-files.js";
 import { reportSiteAccess } from "./site-access.js";
 import { agentDesktop, authorizeAgentDesktop } from "./agent-desktop.js";
 import { ago, called, TabSharing, whoIs, type Seat } from "./tab-sharing.js";
@@ -169,9 +170,11 @@ For extension toolbar popups, side panels and native dialogs, use tallylamp_desk
 
 To debug a Chrome extension, use a browser whose extensionsEnabled is true. There list_pages also lists extension service workers, evaluate_script with serviceWorkerId runs code inside one with that extension's permissions, and list_console_messages includes content-script messages. navigate_page opens an extension's own pages, such as chrome-extension://<id>/popup.html, to inspect like any page. list_extensions shows unpacked extensions, and trigger_extension_action clicks one's toolbar button on the selected page. install_extension loads an unpacked folder from the Tallylamp host's disk, and reload_extension reloads one after its files change. Only the browser's owner may install, reload or uninstall. These tools are refused on linked browsers and where extensionsEnabled is false; ask the administrator to turn on Extensions for that browser rather than retrying. Do not install, remove or change extension permissions without the user's explicit request.
 
-A browser whose kind is "linked" is a person's own browser, reached through the Tallylamp Link extension. You can only use tabs that person has shared, and link.sharedTabs lists them. If link.online is false, or no tab is shared, you cannot fix that yourself: ask the user to open that browser and press Share this tab in the extension, then continue. A tab may be shared for one site only, and navigating away from it is then refused; ask the user to share it for any site if the task needs that. On a linked browser you cannot upload local files, read the browser-wide cookie jar, resize or close the window, close tabs you did not open, save the profile, use a proxy or tunnel, reach its extensions, or lend or borrow it. Only the agents the user ticked for it in the dashboard can use it; if one you need is not in your browser list, ask the user to add you on its page in the dashboard. The person can stop sharing at any moment, so expect a tab to disappear mid-task and say so plainly when it does. tallylamp_stop_browser hands every shared tab back to them.
+A browser whose kind is "linked" is a person's own browser, reached through the Tallylamp Link extension. You can only use tabs that person has shared, and link.sharedTabs lists them. If link.online is false, or no tab is shared, you cannot fix that yourself: ask the user to open that browser and press Share this tab in the extension, then continue. A tab may be shared for one site only, and navigating away from it is then refused; ask the user to share it for any site if the task needs that. On a linked browser you cannot reach the person's own files, read the browser-wide cookie jar, resize or close the window, close tabs you did not open, save the profile, use a proxy or tunnel, reach its extensions, or lend or borrow it. Only the agents the user ticked for it in the dashboard can use it; if one you need is not in your browser list, ask the user to add you on its page in the dashboard. The person can stop sharing at any moment, so expect a tab to disappear mid-task and say so plainly when it does. tallylamp_stop_browser hands every shared tab back to them.
 
 The host may cap processes and threads for all browsers together. A browser with pinned: true is one the operator keeps room for; do not stop, delete or repurpose it unless asked. A browser with starred: true is one the operator marked as important; do not delete or repurpose it unless asked. If a start fails with fleet_full, the host is out of room: stop a browser you no longer need rather than retrying in a loop. If the error says the administrator can reset the browser's thread counts, tell the user; an agent cannot reset them. A browser whose status is "unhealthy" was found broken and is being restarted; wait a few seconds and call tallylamp_use_browser again. Notes starting with [tallylamp] on a tool result say what happened to your browser; tell the user when one says a browser was stopped or restarted. A browser whose worker field is set runs on another host. Drive it the same way: every tool works there, including upload_file, tunnels and the desktop tools. Only saving it as a saved profile and install_extension are refused there, with a message saying so; ask the user to move the browser to the main instance if the task needs that. A browser whose gateway field is set reaches the web through a computer of the operator's, so sites see that connection rather than this host's. When its gateway.online is false, every page in it fails to load (ERR_TUNNEL_CONNECTION_FAILED): tell the user to start that gateway instead of retrying. Only the operator can choose or change a browser's gateway.
+
+${FILE_INSTRUCTIONS}
 
 First-class Android devices are connected through tallylamp android (Redroid, AVD, or USB phone). Call tallylamp_list_android_devices to discover devices granted to this agent. Use tallylamp_android_screenshot (lossless native PNG) and tallylamp_android_ui_tree (parsed UI nodes with bounds) to inspect the screen, and tallylamp_android_action for tap, swipe, text, keyevent, open_url, open_app, share_media (push a JPEG/PNG into Instagram's story or TikTok's share flow) or cleanup_media (revoke the grants and delete that picture afterwards). If an action returns human_controlling_device, stop automated input and retry once the human releases control; screenshots and UI-tree reads remain available during human control.
 
@@ -524,6 +527,7 @@ export const LIFECYCLE_TOOLS: Tool[] = [
       },
     },
   },
+  ...FILE_TOOLS,
   {
     name: "tallylamp_select_page",
     description:
@@ -651,6 +655,7 @@ const BROWSER_ID = {
 function withBrowserRouting(tool: Tool): Tool {
   return {
     ...tool,
+    ...(tool.name === "upload_file" ? { description: tool.description + UPLOAD_NOTE } : {}),
     inputSchema: {
       ...tool.inputSchema,
       properties: { ...tool.inputSchema.properties, browserId: BROWSER_ID },
@@ -1023,24 +1028,18 @@ export class McpGateway {
         };
       }
       const tab = binding ? await this.enterTab(binding, name, args) : null;
-      // The bridge hands Chrome a path on this host. Chrome on a worker reads its own disk, so
-      // the files go there first, to a path that is the same on both (workers.ts, stageUploads).
-      // The bridge's answer names the path it was given, so each copy's path is put back to the
-      // one the agent asked for: that is the file it knows about.
-      let staged: Array<[copy: string, asked: string]> = [];
+      // An agent names one of this browser's files. The bridge hands Chrome a path, which has to
+      // be one on the host that Chrome runs on, and its answer repeats it, so what the agent
+      // asked for is put back there: that is the file it knows about.
+      let staged: Array<[path: string, asked: string]> = [];
+      const askedPaths = args.filePaths;
       if (name === "upload_file") {
-        const row = this.browsers.row(context.browserId);
-        if (row.worker_id) {
-          try {
-            const asked = args.filePaths;
-            const copies = await this.browsers.workers.stageUploads(row, asked);
-            if (Array.isArray(asked) && Array.isArray(copies)) {
-              staged = copies.map((c, i): [string, string] => [String(c), String(asked[i])]).filter(([c, a]) => c !== a);
-            }
-            args = { ...args, filePaths: copies };
-          } catch (e) {
-            return this.toolError(e);
-          }
+        try {
+          const { paths, said } = await uploadPaths(this.browsers, context.principal, this.browsers.row(context.browserId), askedPaths);
+          staged = said;
+          args = { ...args, filePaths: paths };
+        } catch (e) {
+          return this.toolError(e);
         }
       }
       // Upload staging and bridge startup can yield. Re-check the same target before dispatch.
@@ -1076,6 +1075,8 @@ export class McpGateway {
           }
         }
       }
+      const hint = name === "upload_file" && result.isError ? pathHint(askedPaths) : null;
+      if (hint && Array.isArray(result.content)) result.content.push({ type: "text", text: hint });
       void this.browsers.refreshPageInfo(bound);
       if (name === "navigate_page" || name === "new_page") {
         const { outcome, url } = navigationOutcome(result);
@@ -1774,6 +1775,7 @@ export class McpGateway {
           ],
         };
       }
+      if (FILE_TOOLS.some((tool) => tool.name === name)) return await callFileTool(this.browsers, p, name, args, context.browserId ?? "");
       if (name === "tallylamp_list_tunnels") {
         const target = String(args.browserId ?? context.browserId ?? "");
         if (!target) throw Err.invalid("pass browserId, or bind a browser first with tallylamp_use_browser");

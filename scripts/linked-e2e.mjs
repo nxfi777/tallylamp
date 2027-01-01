@@ -12,9 +12,10 @@
 // is not part of `npm test`.
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import WebSocket from "ws";
 const OUT = process.argv[2] ?? path.join(os.tmpdir(), "tallylamp-linked-e2e"); mkdirSync(OUT, { recursive: true }); const EXT = path.resolve("extension");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(...a);
@@ -45,21 +46,23 @@ const launch = (dir, flags = []) => {
   const profile = path.join(OUT, dir); rmSync(profile, { recursive: true, force: true });
   const chrome = spawn(process.env.CHROME_BIN ?? (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "google-chrome"), ["--headless=new", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging", `--user-data-dir=${profile}`, "--no-first-run", "--disable-gpu", ...flags, "about:blank"], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   chromes.push(chrome);
-  let id = 0, buf = ""; const waits = new Map();
-  chrome.stdio[4].on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\0")) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); if (m.id && waits.has(m.id)) { waits.get(m.id)(m); waits.delete(m.id); } } });
-  return (method, params = {}, sessionId) => new Promise((res, rej) => {
+  let id = 0, buf = ""; const waits = new Map(); const heard = [];
+  chrome.stdio[4].on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\0")) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); if (m.id && waits.has(m.id)) { waits.get(m.id)(m); waits.delete(m.id); } else if (m.method) heard.push(m); } });
+  const send = (method, params = {}, sessionId) => new Promise((res, rej) => {
     const i = ++id;
     const timeout = setTimeout(() => { waits.delete(i); rej(new Error(`${method}: timed out after 90 seconds`)); }, 90_000);
     waits.set(i, (m) => { clearTimeout(timeout); m.error ? rej(new Error(`${method}: ${m.error.message}`)) : res(m.result); });
     chrome.stdio[3].write(JSON.stringify({ id: i, method, params, sessionId }) + "\0");
   });
+  return Object.assign(send, { heard });
 };
-/** Script in the extension's panel page, which can message its service worker. */
-const panelOf = async (send, extId) => {
-  const { targetId } = await send("Target.createTarget", { url: `chrome-extension://${extId}/panel.html` });
+/** Script in the extension's panel page, which can message its service worker. Opens one in a tab unless given another. */
+const panelOf = async (send, extId, opened) => {
+  const targetId = opened ?? (await send("Target.createTarget", { url: `chrome-extension://${extId}/panel.html` })).targetId;
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
   await sleep(1200);
-  return async (expr) => timed("extension", expr.match(/type:\s*["\']([^"\']+)/)?.[1] ?? "panel evaluation", async () => { const r = await send("Runtime.evaluate", { expression: `(async()=>{${expr}})()`, awaitPromise: true, returnByValue: true }, sessionId); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text); return r.result.value; });
+  const run = async (expr) => timed("extension", expr.match(/type:\s*["\']([^"\']+)/)?.[1] ?? "panel evaluation", async () => { const r = await send("Runtime.evaluate", { expression: `(async()=>{${expr}})()`, awaitPromise: true, returnByValue: true }, sessionId); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text); return r.result.value; });
+  return Object.assign(run, { sessionId });
 };
 try {
   for (let i = 0; i < 60; i++) { try { await fetch(`${base}/api/v1/openapi.json`); break; } catch { await sleep(250); } }
@@ -145,6 +148,44 @@ try {
   const clicked = await call("click", { pageId: 1, uid }); check("click lands on the real button", !clicked.err, clicked.text);
   const ev = await call("evaluate_script", { pageId: 1, function: "() => document.getElementById('h').textContent" }); check("evaluate_script sees the click's effect", /clicked/.test(ev.text), ev.text);
   const shot = await call("take_screenshot", { pageId: 1 }); check("take_screenshot returns an image", !shot.err && /\[image\]/.test(shot.text), shot.text);
+  // Somebody looking on in the dashboard must not cost the agent its clicks, or the person here theirs.
+  const { ticket } = await (await fetch(`${base}/api/v1/browsers/${b.id}/viewer-ticket`, { method: "POST", headers: H, body: JSON.stringify({ mode: "watch" }) })).json();
+  const watcher = new WebSocket(`${base.replace("http", "ws")}/api/v1/browsers/${b.id}/view?ticket=${encodeURIComponent(ticket)}&surface=tab`, { headers: { cookie, origin: base } });
+  const pictures = await new Promise((r) => { watcher.on("message", (_, binary) => { if (binary) r(true); }); watcher.on("error", () => r(false)); setTimeout(r, 8_000, false); });
+  await call("evaluate_script", { pageId: 1, function: "() => { document.getElementById('h').textContent = 'again'; }" });
+  await call("click", { pageId: 1, uid });
+  const watched = await call("evaluate_script", { pageId: 1, function: "() => document.getElementById('h').textContent" }); check("a click still lands while somebody watches in the dashboard", pictures && /clicked/.test(watched.text), `${pictures ? "" : "no picture arrived; "}${watched.text}`);
+  watcher.close();
+  // Files. Saving has to be a real download that leaves the panel where it is, and attaching has to
+  // put the file in a page on a computer this server has no disk on.
+  const downloads = path.join(OUT, "downloads"); rmSync(downloads, { recursive: true, force: true }); mkdirSync(downloads);
+  await send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
+  const until = async (what) => { for (let i = 0; i < 40; i++) { const v = await what(); if (v) return v; await sleep(250); } return null; };
+  const sent = await call("tallylamp_send_file", { file: "report.txt", content: "written by the agent" }); check("the agent sends a file to the person's computer", !sent.err, sent.text);
+  const asPerson = (expression, page) => send("Runtime.evaluate", { expression, userGesture: true, awaitPromise: true }, page.sessionId);
+  const press = (key, page = inExt) => asPerson(`document.querySelector('[data-k^="${key}"]').click()`, page);
+  // Saving is tried in the side panel itself, which is not a tab. Chrome opens it only on a person's press.
+  const panels = async () => (await send("Target.getTargets")).targetInfos.filter((t) => t.url === `chrome-extension://${extId}/panel.html`).map((t) => t.targetId);
+  const before = await panels();
+  await asPerson("chrome.windows.getCurrent().then((w) => chrome.sidePanel.open({ windowId: w.id }))", inExt);
+  const side = await panelOf(send, extId, await until(async () => (await panels()).find((t) => !before.includes(t))));
+  check("the side panel opens, and is not a tab", await side("return !(await chrome.tabs.getCurrent())"));
+  check("it offers the file", await until(() => side(`return /report\\.txt/.test(document.body.innerText) && /from E2E agent/.test(document.body.innerText)`)), await side("return document.body.innerText"));
+  await press("save:", side);
+  const savedFile = path.join(downloads, "report.txt");
+  check("Save puts it with the downloads", await until(() => existsSync(savedFile)) && readFileSync(savedFile, "utf8") === "written by the agent");
+  check("and the panel stays, with nothing waiting", await side(`return location.pathname === "/panel.html" && !document.querySelector('[data-k^="save:"]')`));
+  await asPerson("window.close()", side).catch(() => undefined);
+  const cv = path.join(OUT, "cv.txt"); writeFileSync(cv, "chosen by the person");
+  await send("Page.enable", {}, inExt.sessionId); await send("Page.setInterceptFileChooserDialog", { enabled: true }, inExt.sessionId); await press("send-file");
+  const chooser = await until(() => send.heard.find((m) => m.method === "Page.fileChooserOpened"));
+  await send("DOM.setFileInputFiles", { files: [cv], backendNodeId: chooser.params.backendNodeId }, inExt.sessionId);
+  check("the panel sends one the person picks", await until(() => inExt("return /Sent\\. Your agent can use it now/.test(document.body.innerText)")), await inExt("return document.body.innerText"));
+  const got = await call("tallylamp_get_file", { file: "cv.txt", as: "content" }); check("the agent reads it", /chosen by the person/.test(got.text), got.text);
+  const input = (await call("take_snapshot", { pageId: 1 })).text.match(/uid=(\S+) button "(?:Choose|No) [^"]*file/i)?.[1];
+  const attached = await call("upload_file", { pageId: 1, uid: input, filePaths: ["cv.txt"] }); check("upload_file attaches it in the real page", !attached.err, attached.text);
+  const inPage = await call("evaluate_script", { pageId: 1, function: "async () => { const [f] = document.getElementById('f').files; return f && f.name + ': ' + await f.text(); }" }); check("the page has the file", /cv\.txt: chosen by the person/.test(inPage.text), inPage.text);
+
   const nav = await call("navigate_page", { pageId: 1, url: `http://127.0.0.1:${PP}/two` }); check("navigate_page within the shared site works", !nav.err && /two/.test(nav.text), nav.text);
   const away = await call("navigate_page", { pageId: 1, url: "https://example.com/" }); check("navigating off the shared site is refused by the extension", /shared for 127\.0\.0\.1 only/.test(away.text), away.text);
   const np = await call("new_page", { url: `http://127.0.0.1:${PP}/two` }); check("new_page opens an agent tab in the person's browser", !np.err, np.text);

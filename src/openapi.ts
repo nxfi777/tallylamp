@@ -7,6 +7,28 @@ const proxyInput = {
     password: { type: "string", maxLength: 1024, writeOnly: true },
   },
 };
+const browserFile = { type: "object", properties: {
+  id: { type: "string", description: "What the other calls take as {file}. On a hosted browser it is the file's name." },
+  name: { type: "string" }, size: { type: "integer" }, at: { type: "string", format: "date-time" },
+  from: { type: "object", description: "Who put it there. page: the browser downloaded it. computer: the person at a linked browser sent it.",
+    properties: { type: { enum: ["page", "admin", "agent", "computer"] }, name: { type: ["string", "null"] } } },
+  partial: { enum: ["downloading", "unfinished"], description: "Present when not all of it is there." },
+  delivery: { enum: ["waiting", "saved", "dismissed"], description: "What the person at a linked browser has done with a file sent to them." },
+  link: { type: ["object", "null"], properties: { url: { type: "string" }, expiresAt: { type: "string", format: "date-time" }, opened: { type: "integer" }, lastOpenedAt: { type: ["string", "null"] } } },
+} };
+const uploadState = { description: "How much has arrived", content: { "application/json": { schema: { type: "object", properties: {
+  name: { type: "string" }, received: { type: "integer" }, size: { type: ["integer", "null"] }, done: { type: "boolean" },
+} } } } };
+const storageState = { description: "What is connected, never with its keys. storage is null when files are served from this instance.", content: { "application/json": { schema: { type: "object", properties: {
+  storage: { type: ["object", "null"], properties: {
+    kind: { enum: ["bucket", "transfer.sh"] }, source: { enum: ["environment", "dashboard"] }, name: { type: ["string", "null"] }, host: { type: "string" },
+    working: { type: "boolean" }, error: { type: ["string", "null"] },
+  } },
+  probe: { type: ["object", "null"], description: "Addresses the dashboard tries from the operator's own browser." },
+  left: { type: "integer", description: "Files that could not be deleted from the storage that was left." },
+} } } } };
+/** Addresses that are their own permission are at the root, beside the API and not under it. */
+const atRoot = [{ url: "/" }];
 const browserInput = { type: "object", properties: {
   name: { type: "string" }, metadata: { type: "object" }, proxy: proxyInput,
 } };
@@ -56,6 +78,64 @@ export const openApiSpec = {
     },
     "/browsers/{id}/sites/{siteId}": {
       delete: { summary: "Remove a website from the profile inventory", responses: { "204": { description: "removed" } } },
+    },
+    "/browsers/{id}/files": {
+      get: { summary: "List a browser's files, newest first: what its pages downloaded and what was sent to it. On a linked browser, only what was sent to or by the person there. See docs/files.md.",
+        responses: { "200": { description: "At most 500; more is how many older ones are left out", content: { "application/json": { schema: { type: "object", properties: {
+          files: { type: "array", items: browserFile }, more: { type: "integer" },
+        } } } } }, "403": { description: "not this agent's browser, or its grant is read only" } } },
+      post: { summary: "Start sending a file to a browser. PUT its bytes to the url this returns.",
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", properties: {
+          name: { type: "string" }, size: { type: "integer", minimum: 0, description: "In bytes, at most 5 GB. Needed for a direct address." },
+        } } } } },
+        responses: { "201": { description: "url works for 6 hours and needs no token. direct is an address in the connected bucket for a linked browser's file, or null: PUT the file there instead and then POST to {url}/done.",
+          content: { "application/json": { schema: { type: "object", properties: { id: { type: "string" }, name: { type: "string" }, url: { type: "string" }, direct: { type: ["string", "null"] } } } } } },
+          "403": { description: "no control of this browser" }, "413": { description: "over 5 GB" }, "429": { description: "50 uploads to this browser are unfinished" } } },
+    },
+    "/browsers/{id}/files/{file}": {
+      delete: { summary: "Delete a file and turn off its link", responses: { "200": { description: "deleted" }, "403": { description: "no control of this browser, or it is not this agent's browser and another sent the file" }, "404": { description: "no such file" }, "409": { description: "still downloading" } } },
+    },
+    "/browsers/{id}/files/{file}/content": {
+      get: { summary: "Download a file. Takes Range.", responses: { "200": { description: "the file, as an attachment" }, "206": { description: "the part asked for" }, "302": { description: "its copy in the connected storage" }, "404": { description: "no such file" }, "409": { description: "not all of it is there, or its host is unreachable" } } },
+    },
+    "/browsers/{id}/files/{file}/link": {
+      post: { summary: "Make a link that downloads this one file with no account, or change how long it lasts. An agent can only make an existing link last longer.",
+        requestBody: { content: { "application/json": { schema: { type: "object", properties: { hours: { type: "number", exclusiveMinimum: 0, maximum: 720, default: 24 } } } } } },
+        responses: { "201": { description: "name, size and link" }, "400": { description: "hours out of range" }, "404": { description: "no such file" } } },
+      delete: { summary: "Turn the link off", responses: { "200": { description: "ended, also when there was none" }, "403": { description: "no control of this browser" }, "404": { description: "no such file" } } },
+    },
+    "/u/{token}": { servers: atRoot,
+      get: { summary: "How much of an upload has arrived", security: [], responses: { "200": uploadState, "404": { description: "expired or never one" } } },
+      put: { summary: "Send a file, whole or in parts in order, each with Content-Range: bytes FIRST-LAST/SIZE", security: [],
+        requestBody: { required: true, content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } } },
+        responses: { "200": uploadState, "404": { description: "expired or never one" }, "409": { description: "this part starts after what has arrived; continue from there" }, "413": { description: "over 5 GB, or more than it was going to be" }, "507": { description: "not enough room on the disk" } } },
+      delete: { summary: "Give up an upload and discard what arrived", security: [], responses: { "200": { description: "ended" } } },
+    },
+    "/u/{token}/done": { servers: atRoot,
+      post: { summary: "Say that all of it was sent: after a PUT to the direct address, or to try again when the last answer was lost. Safe to repeat.", security: [],
+        responses: { "200": uploadState, "409": { description: "not all of it has arrived" } } },
+    },
+    "/f/{token}/{name}": { servers: atRoot,
+      get: { summary: "Download a shared file. With Accept: text/html, a page with a Download button.", security: [],
+        responses: { "200": { description: "the file, or the page" }, "302": { description: "its copy in the connected storage" }, "404": { description: "expired, turned off or deleted" }, "503": { description: "its host cannot be reached right now" } } },
+    },
+    "/storage": {
+      get: { summary: "Where links download from, when that is not this instance (administrator only)", responses: { "200": storageState } },
+      put: { summary: "Connect a bucket or a transfer.sh server (administrator only). It is tried before it is saved. Its keys are stored unencrypted in SQLite and never returned.",
+        requestBody: { required: true, content: { "application/json": { schema: { oneOf: [
+          { type: "object", required: ["endpoint", "accessKeyId", "secretAccessKey"], properties: {
+            kind: { const: "bucket" }, endpoint: { type: "string", description: "The S3 address; it may end with the bucket's name" }, name: { type: "string" },
+            accessKeyId: { type: "string" }, secretAccessKey: { type: "string", writeOnly: true },
+          } },
+          { type: "object", required: ["kind", "url"], properties: {
+            kind: { const: "transfer.sh" }, url: { type: "string" }, user: { type: "string" }, password: { type: "string", writeOnly: true },
+          } },
+        ] } } } },
+        responses: { "200": storageState, "400": { description: "it does not work; the message says why" }, "409": { description: "set by environment variables" } } },
+      delete: { summary: "Disconnect it (administrator only). Links go back to this instance. What Tallylamp put there is deleted, with the files for linked browsers that were only there.", responses: { "200": storageState, "409": { description: "set by environment variables" } } },
+    },
+    "/storage/check": {
+      post: { summary: "Try the connected storage again now (administrator only)", responses: { "200": storageState } },
     },
     "/browsers/{id}/tunnels": {
       get: { summary: "List live loopback tunnels on this browser", responses: { "200": { description: "ok" } } },

@@ -1,7 +1,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
@@ -16,6 +16,9 @@ import { hub } from "../src/events.js";
 import { candidates, requestBrowser } from "../src/lending.js";
 import { allocatePort } from "../src/chrome.js";
 import { startWorker, type WorkerState } from "../src/worker.js";
+import { callFileTool, uploadPaths } from "../src/mcp-files.js";
+import { connectStorage, disconnectStorage } from "../src/storage.js";
+import { BUCKET_KEYS, fakeBucket } from "./stores.js";
 
 let ctx: TestCtx;
 
@@ -35,14 +38,19 @@ class FakeExtension {
   intercept?: (call: Call) => boolean;
   readonly tabs = new Map<number, { targetId: string; url: string; title: string }>();
   closed: Promise<number>;
+  /** What the server told it without being asked, newest last. */
+  readonly told: Array<Record<string, any>> = [];
+  /** The call being handled, for an `intercept` that answers it itself. */
+  lastId = 0;
   private nextTab = 100;
+  private asked = 0;
 
   private constructor(private readonly ws: WebSocket) {
     this.closed = new Promise((r) => ws.once("close", (code) => r(code)));
     ws.on("message", (raw) => this.onMessage(JSON.parse(String(raw))));
   }
 
-  static async connect(token: string, tabs: Array<[number, string, string]> = []): Promise<FakeExtension> {
+  static async connect(token: string, tabs: Array<[number, string, string]> = [], about: Record<string, unknown> = {}): Promise<FakeExtension> {
     const ws = new WebSocket(`${ctx.url.replace("http", "ws")}/api/v1/links/connect`);
     await new Promise<void>((resolve, reject) => ws.once("open", () => resolve()).once("error", reject));
     const ext = new FakeExtension(ws);
@@ -51,7 +59,7 @@ class FakeExtension {
       ws.on("message", (raw) => JSON.parse(String(raw)).event === "welcome" && resolve(true));
       ws.once("close", () => resolve(false));
     });
-    ws.send(JSON.stringify({ event: "hello", token, product: "Chrome/140.0.0.0", userAgent: "Mozilla/5.0 Test", tabs: [...ext.tabs].map(([tabId, t]) => ext.wire(tabId, t)) }));
+    ws.send(JSON.stringify({ event: "hello", token, product: "Chrome/140.0.0.0", userAgent: "Mozilla/5.0 Test", ...about, tabs: [...ext.tabs].map(([tabId, t]) => ext.wire(tabId, t)) }));
     if (!(await welcomed)) throw new Error("rejected");
     return ext;
   }
@@ -79,9 +87,30 @@ class FakeExtension {
     this.ws.close();
   }
 
-  private onMessage(msg: { id?: number; method?: string; params?: Record<string, unknown> }): void {
+  /** The person pressing something in the panel that needs the server. */
+  async ask(method: string, params: Record<string, unknown>): Promise<any> {
+    const ask = ++this.asked;
+    this.emit({ ask, method, params });
+    for (let i = 0; i < 100; i++) {
+      const answer = this.told.find((m) => m.event === "answer" && m.ask === ask);
+      if (answer?.error) throw new Error(answer.error);
+      if (answer) return answer.result;
+      await sleep(10);
+    }
+    throw new Error("no answer");
+  }
+
+  /** The names of the files it was last told are waiting. */
+  async waiting(): Promise<string[]> {
+    await sleep(30);
+    return this.told.filter((m) => m.event === "files").at(-1)?.waiting.map((f: { name: string }) => f.name);
+  }
+
+  private onMessage(msg: { id?: number; method?: string; params?: Record<string, unknown>; event?: string }): void {
+    if (msg.event) this.told.push(msg);
     if (typeof msg.id !== "number" || !msg.method) return;
     const params = msg.params ?? {};
+    this.lastId = msg.id;
     const call = { method: msg.method === "cdp" ? `cdp:${String(params.method)}` : msg.method, params };
     this.calls.push(call);
     if (this.intercept?.(call)) return;
@@ -777,6 +806,168 @@ describe("linked browsers", () => {
     assert.equal(after.isError, true, after.text);
     assert.match(after.text, /unauthorized.*not been shared/);
     assert.equal(ctx.browsers.publicView(ctx.browsers.row(browserId)).mcpAttached, 0);
+    ext.close();
+    await ext.closed;
+  });
+
+  it("passes files between a linked browser and whoever may use it, which the person saves or waves away", async () => {
+    const mine = createAgent({ name: "Scout" });
+    const other = createAgent({ name: "Not ticked" });
+    const { token, browserId } = await pair({ agentIds: [mine.agent.id] });
+    const say = async (name: string, args: Record<string, unknown>) =>
+      JSON.parse(((await callFileTool(ctx.browsers, mine.agent, name, args, browserId)).content as Array<{ text: string }>)[0]!.text);
+    const files = async () => ((await json(`${ctx.url}/api/v1/browsers/${browserId}/files`, { headers: { Cookie: ctx.cookie } })).body as { files: Array<Record<string, any>> }).files;
+    await assert.rejects(callFileTool(ctx.browsers, other.agent, "tallylamp_list_files", {}, browserId), /has not been shared with this agent/);
+
+    // Sent while the person's browser is away: it waits.
+    await say("tallylamp_send_file", { file: "report.pdf", content: "the report" });
+    await say("tallylamp_send_file", { file: "extra.txt", content: "extra" });
+    // Two small ones can arrive within one millisecond, and the later one is still the newer.
+    getDb().prepare(`UPDATE shared_files SET ready_at = ? WHERE browser_id = ?`).run(new Date().toISOString(), browserId);
+    assert.deepEqual((await files()).map((f) => [f.name, f.size, f.delivery, f.from]), [
+      ["extra.txt", 5, "waiting", { type: "agent", name: "Scout" }], ["report.pdf", 10, "waiting", { type: "agent", name: "Scout" }],
+    ]);
+
+    // An extension from before this is not sent what it would not understand.
+    const old = await FakeExtension.connect(token);
+    assert.equal((await view(browserId)).link.takesFiles, false);
+    await sleep(50);
+    assert.deepEqual(old.told.map((m) => m.event), ["welcome"]);
+    old.close();
+    await old.closed;
+
+    const ext = await FakeExtension.connect(token, [], { files: true });
+    assert.equal((await view(browserId)).link.takesFiles, true);
+    assert.deepEqual(await ext.waiting(), ["extra.txt", "report.pdf"]);
+    const [extra, report] = ext.told.find((m) => m.event === "files")!.waiting;
+    assert.deepEqual(report, { id: report.id, name: "report.pdf", size: 10, from: "Scout" });
+
+    // Saving gives an address the browser can download from with nobody signed in.
+    // A path, because the person may have linked to another name than the public one.
+    const { url } = await ext.ask("files.save", { id: report.id });
+    assert.match(url, /^\/f\/[\w-]+\/report\.pdf$/);
+    const saved = await fetch(ctx.url + url, { headers: { Accept: "text/html" } });
+    assert.match(saved.headers.get("content-disposition")!, /^attachment; filename="report\.pdf"/);
+    assert.equal(await saved.text(), "the report");
+    await ext.ask("files.dismiss", { id: extra.id });
+    assert.deepEqual(await ext.waiting(), []);
+    assert.deepEqual((await files()).map((f) => [f.name, f.delivery]), [["extra.txt", "dismissed"], ["report.pdf", "saved"]]);
+    await assert.rejects(ext.ask("files.save", { id: "0123456789abcdef" }), /that file is no longer here/);
+    await assert.rejects(ext.ask("files.list", { id: report.id }), /unknown request/);
+
+    // And the other way: the person sends one, and the agent reads it.
+    const up = await ext.ask("files.send", { name: "C:\\scans\\receipt.txt", size: 6 });
+    assert.deepEqual([up.name, up.direct], ["receipt.txt", null]);
+    assert.equal(((await json(ctx.url + up.url, { method: "PUT", body: "paid 5" })).body as { done: boolean }).done, true);
+    assert.deepEqual(await ext.waiting(), [], "their own file is not offered back to them");
+    const listed = (await say("tallylamp_list_files", {})).files;
+    assert.deepEqual([listed[0].name, listed[0].from, "delivery" in listed[0]], ["receipt.txt", { type: "computer", name: "Work laptop" }, false]);
+    const read = await callFileTool(ctx.browsers, mine.agent, "tallylamp_get_file", { file: "receipt.txt", as: "content" }, browserId);
+    assert.deepEqual(read.content, [{ type: "text", text: "paid 5" }]);
+
+    // A week later it is all gone by itself.
+    getDb().prepare(`UPDATE shared_files SET expires_at = ? WHERE browser_id = ?`).run(new Date(Date.now() - 1000).toISOString(), browserId);
+    await ctx.browsers.files.sweep(true);
+    assert.deepEqual(await files(), []);
+    assert.equal((await fetch(ctx.url + url)).status, 404);
+    ext.close();
+    await ext.closed;
+  });
+
+  it("sends files for a linked browser straight to a connected bucket and back, never through here", async () => {
+    const admin = { type: "admin", id: "admin", name: "Administrator", scopes: ["*"] } as const;
+    const bucket = await fakeBucket();
+    const leave = () => ctx.browsers.files.leaveStorage();
+    await connectStorage(admin, { ...BUCKET_KEYS, endpoint: bucket.url }, leave);
+    const { token, browserId } = await pair();
+    const ext = await FakeExtension.connect(token, [], { files: true });
+    try {
+      const up = ctx.browsers.files.send(admin, browserId, { name: "film.mp4", size: 6 });
+      const done = () => json(`${up.url}/done`, { method: "POST" });
+      assert.ok(up.direct!.startsWith(`${bucket.url}/files/tallylamp/${up.id}/film.mp4?`), up.direct!);
+      assert.equal((await done()).status, 409, "saying so does not make it so");
+      assert.equal((await fetch(up.direct!, { method: "PUT", body: "frames" })).status, 200);
+      assert.equal(((await done()).body as { done: boolean }).done, true);
+      assert.deepEqual(await ext.waiting(), ["film.mp4"]);
+      const { url } = await ext.ask("files.save", { id: up.id });
+      assert.ok(url.startsWith(bucket.url), url);
+      assert.equal(await (await fetch(url)).text(), "frames");
+      // A link to it goes to the same object: there is nothing to copy.
+      const link = await ctx.browsers.files.link(admin, browserId, up.id);
+      const sent = await fetch(link.link.url, { redirect: "manual" });
+      assert.equal(sent.status, 302);
+      assert.ok(sent.headers.get("location")!.startsWith(`${bucket.url}/files/tallylamp/${up.id}/`));
+      assert.equal(bucket.objects.size, 1);
+
+      // A page that is not let in by the bucket sends the same file through here instead.
+      const around = ctx.browsers.files.send(admin, browserId, { name: "small.txt", size: 2 });
+      assert.equal(((await json(around.url, { method: "PUT", body: "ok" })).body as { done: boolean }).done, true);
+      assert.deepEqual(await ext.waiting(), ["small.txt"]);
+
+      await ctx.browsers.files.remove(admin, browserId, up.id);
+      await ctx.browsers.files.sweep(true);
+      assert.equal(bucket.objects.size, 0);
+    } finally {
+      await disconnectStorage(admin, leave);
+      await bucket.close();
+      ext.close();
+      await ext.closed;
+    }
+  });
+
+  it("puts a file that was sent to a linked browser in a page, without touching that computer's disk", async () => {
+    const mine = createAgent({ name: "Filler" });
+    const { token, browserId } = await pair({ agentIds: [mine.agent.id] });
+    const ext = await FakeExtension.connect(token, [[1, "https://example.test/form", "Form"]], { files: true });
+    // The page: what the server asks it to run is run here, on an input like the one it names.
+    class DataTransfer { files: File[] = []; items = { add: (f: File) => this.files.push(f) }; }
+    const input = { type: "file", files: [] as File[], multiple: false, seen: [] as string[], dispatchEvent(e: Event) { this.seen.push(e.type); } };
+    const objects = new Map<string, unknown>([["INPUT", input]]);
+    const wire = (v: { value?: unknown; objectId?: string }) => (v.objectId ? objects.get(v.objectId) : v.value);
+    ext.intercept = ({ method, params }) => {
+      const p = params.params as Record<string, any>;
+      const answer = (result: unknown) => { ext.emit({ id: ext.lastId, result }); return true; };
+      if (method === "cdp:DOM.resolveNode") return answer({ object: { objectId: p.backendNodeId === 7 ? "INPUT" : "OTHER" } });
+      if (method === "cdp:Runtime.releaseObject") objects.delete(p.objectId);
+      if (method !== "cdp:Runtime.callFunctionOn") return false;
+      try {
+        const fn = new Function("DataTransfer", `return (${p.functionDeclaration})`)(DataTransfer) as (...args: unknown[]) => unknown;
+        const out = fn.apply(objects.get(p.objectId), p.arguments.map(wire));
+        if (p.returnByValue) return answer({ result: { value: out } });
+        objects.set("HELD", out);
+        return answer({ result: { objectId: "HELD" } });
+      } catch (e) {
+        return answer({ result: {}, exceptionDetails: { text: "Uncaught", exception: { description: `${(e as Error).name}: ${(e as Error).message}\n    at page` } } });
+      }
+    };
+    const big = Buffer.alloc(4_000_000, "0123456789");
+    await ctx.browsers.files.add(mine.agent, browserId, "photo.jpg", big);
+    await ctx.browsers.files.add(mine.agent, browserId, "second.txt", Buffer.from("2"));
+    const { paths } = await uploadPaths(ctx.browsers, mine.agent, ctx.browsers.row(browserId), ["photo.jpg", "second.txt"]) as { paths: string[] };
+    assert.ok(paths.every((p) => p.startsWith(realpathSync(os.tmpdir()))), "under the temp directory, which is all the bridge takes");
+
+    const rt = await ctx.browsers.ensureRunning(browserId);
+    const cdp = new CdpClient(await browserWsUrl(rt.cdpUrl));
+    await cdp.connect();
+    const { sessionId } = (await cdp.send("Target.attachToTarget", { targetId: "TARGET1", flatten: true })) as { sessionId: string };
+    await cdp.send("DOM.setFileInputFiles", { files: [paths[0]], backendNodeId: 7 }, sessionId);
+    assert.deepEqual([input.files.length, input.files[0]!.name, input.files[0]!.type], [1, "photo.jpg", "image/jpeg"]);
+    assert.ok(Buffer.from(await input.files[0]!.arrayBuffer()).equals(big), "every byte of it, in order");
+    assert.deepEqual(input.seen, ["input", "change"]);
+    const pieces = ext.calls.filter((c) => c.method === "cdp:Runtime.callFunctionOn").map((c) => JSON.stringify(c.params).length);
+    assert.ok(pieces.length >= 5 && Math.max(...pieces) < 2_200_000, `in pieces: ${pieces}`);
+    assert.deepEqual(ext.calls.filter((c) => c.params.attached).length, 1, "the panel counts one file, not every piece");
+    assert.equal(objects.has("HELD"), false, "nothing is left behind in the page");
+
+    // The page's own rules still hold, and are what the agent is told.
+    objects.set("INPUT", input);
+    await assert.rejects(cdp.send("DOM.setFileInputFiles", { files: paths, backendNodeId: 7 }, sessionId), /Non-multiple file input can only accept single file/);
+    objects.set("OTHER", { type: "text" });
+    await assert.rejects(cdp.send("DOM.setFileInputFiles", { files: [paths[1]], backendNodeId: 8 }, sessionId), /Node is not a file input element/);
+    // A path on that computer is still for the extension to refuse.
+    await cdp.send("DOM.setFileInputFiles", { files: ["/Users/someone/taxes.pdf"], backendNodeId: 7 }, sessionId);
+    assert.deepEqual((ext.calls.at(-1)!.params.params as { files: string[] }).files, ["/Users/someone/taxes.pdf"]);
+    await cdp.close();
     ext.close();
     await ext.closed;
   });

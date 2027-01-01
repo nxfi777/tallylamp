@@ -36,8 +36,8 @@ writes and API mutations are blocked for the duration of the export.
 
 The CLI streams the archive into a private temporary file and publishes the final
 filename only after a complete download. It refuses to overwrite an existing
-file. The archive contains browser logins, proxy credentials, and agent token
-hashes; protect it as you would the original data volume.
+file. The archive contains browser logins, proxy credentials, storage keys, and
+agent token hashes; protect it as you would the original data volume.
 
 ## What transfers
 
@@ -46,7 +46,8 @@ hashes; protect it as you would the original data volume.
 - Managed Chrome profile files, including browser storage, bookmarks, history,
   installed extensions and session files. Chrome runtime locks are omitted.
 - All saved profile templates and their metadata and site manifests.
-- Browser downloads, including downloads stored on workers.
+- Hosted browsers' [files](files.md), including those on workers.
+- The keys of a bucket or transfer.sh server connected in **Settings → Files**.
 - Agents, raw API credential hashes, standing browser permissions, audit and
   activity records.
 
@@ -63,6 +64,9 @@ space for that worker data. Compression uses a low level to limit CPU cost.
 Linked browsers belong to the person's installed Chrome, outside Tallylamp's
 managed storage. Their inventory and permissions transfer; their actual Chrome
 profiles do not. Pair the extension with the new instance after restore.
+
+Share links do not transfer, and neither do files that are waiting for a linked
+browser or came from one. Save those first.
 
 ## Import into a new data directory
 

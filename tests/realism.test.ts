@@ -49,6 +49,35 @@ describe("browser realism differential", { skip: !chromeAvailable }, () => {
     }
   });
 
+  it("saves what a page downloads in the folder that is the browser's files", async () => {
+    const { launchChrome, stopRuntime } = await import("../src/chrome.js");
+    const { CdpClient, browserWsUrl } = await import("../src/cdp.js");
+    const { listFolder } = await import("../src/folder.js");
+    const { createServer } = await import("node:http");
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "tallylamp-downloads-"));
+    const files = join(dir, "files");
+    const server = createServer((_req, res) => res.writeHead(200, { "content-disposition": 'attachment; filename="tallylamp-test.bin"' }).end("downloaded"));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+    let rt: Awaited<ReturnType<typeof launchChrome>> | undefined;
+    try {
+      rt = await launchChrome({ profileDir: join(dir, "profile"), downloadDir: files });
+      const cdp = new CdpClient(await browserWsUrl(rt.cdpUrl));
+      await cdp.connect();
+      await cdp.send("Target.createTarget", { url });
+      for (let i = 0; i < 50 && !(await listFolder(files)).some((f) => !f.partial); i++) await new Promise((r) => setTimeout(r, 100));
+      assert.deepEqual((await listFolder(files)).map((f) => [f.name, f.size]), [["tallylamp-test.bin", 10]]);
+      await cdp.close();
+    } finally {
+      if (rt) await stopRuntime(rt);
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("persists newly written cookies and local storage through an immediate stop", async () => {
     const { launchChrome, stopRuntime } = await import("../src/chrome.js");
     const { CdpClient, browserWsUrl, evaluate } = await import("../src/cdp.js");

@@ -66,6 +66,10 @@ CONNECT. The [proxy guide](proxies.md) covers authentication and protocol limits
 | Current controller | `control_leases` |
 | Human viewer | short-lived single-use ticket → loopback CDP screencast |
 | Loopback tunnel | `browser_tunnels` + an outbound WebSocket from the machine reached |
+| Hosted browser's files | `/data/downloads/<id>`, the folder its Chrome downloads to; the folder is the truth |
+| File sent to a browser | `shared_files`: who sent it and its upload address. For a linked browser, also the file itself, in `/data/files` or the bucket |
+| Share link | `file_links`, plus its copy in the connected storage, if any |
+| Connected storage | `meta` row `storage`, or four `TALLYLAMP_S3_*` variables |
 
 ## Interfaces
 
@@ -161,9 +165,34 @@ against that browser's display, each one checked against the few commands
 Tallylamp builds. Tunnels keep ending at the main instance: `workers.ts` holds a
 socket to each worker browser, and the worker's egress proxy asks over it
 whenever Chrome dials a private address (`serveTunnelDials`, `TunnelMux` in
-`src/tunnels.ts`). `upload_file` copies the file to the worker first, to one
-path that exists on both hosts, because the bridge checks the path here and
-Chrome reads it there (`stageUploads`).
+`src/tunnels.ts`). `upload_file` needs one path that exists on both hosts, because
+the bridge checks the path here and Chrome reads it there. A file on this host is
+copied to the worker first (`stageUploads`), and one of the browser's own files is
+copied into place on the worker (`stageFile`).
+
+## Files
+
+`src/files.ts` lists, sends, shares and deletes. A hosted browser's files are
+whatever is in its download folder (`src/folder.ts`), on the host its Chrome runs
+on. A linked browser has no folder here, so a file for it is a row and its bytes
+until the person saves it. `src/files-api.ts` has the routes, among them the two that
+need no account: `/u/TOKEN` takes a file in and `/f/TOKEN` gives one out. They are
+mounted before anything that reads request bodies.
+
+An upload can arrive in parts, since a host in between may end a long request. It is
+written beside the database, and moved into the browser's folder when the last byte
+is there.
+
+`src/storage.ts` holds the one thing that can be connected to spare this host's
+traffic: a bucket (`src/s3.ts`) or a transfer.sh server (`src/transfersh.ts`). The
+first download of a link copies the file there, and each download is then a redirect.
+It is checked every few minutes, and while it does not answer, files come from this
+disk. Details are in [files.md](files.md).
+
+In the live view, a page's file picker is caught with
+`Page.setInterceptFileChooserDialog` while a person has control, because Chrome would
+open it on a display nobody can see. What they choose goes into the browser's folder
+and then into the page.
 
 ## Lending and granting access to a browser
 

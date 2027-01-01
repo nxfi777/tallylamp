@@ -7,12 +7,15 @@
 // panel.html?demo=<state> renders a fixture with no extension APIs at all, so every state can
 // be looked at in an ordinary browser tab. States: unpaired, unpaired-error, pairing, linked,
 // connecting, ready, unshareable, dashboard, other-extension, shared-here, shared-connecting,
-// shared-elsewhere, offline, notice, notice-left, flagged. &tab=2 puts another fixture tab in front.
+// shared-elsewhere, offline, notice, notice-left, flagged, files, files-many, sending. &tab=2 puts
+// another fixture tab in front.
 
 import { onServer, siteOf } from "./guard.js";
 // A copy of the dashboard's dashboard/vendor, kept identical by tests/linked-extension.test.ts.
 import { orb } from "./vendor/orbs.js";
 import { normalizeServer } from "./address.js";
+// A copy of the dashboard's dashboard/upload.js, kept identical by the same test.
+import { droppedFiles, sendFile, sentence, sizeText } from "./upload.js";
 
 const PRIVACY = "https://tallylamp.dev/privacy";
 const SHORTCUTS = "chrome://extensions/shortcuts";
@@ -87,6 +90,8 @@ const ICONS = {
   file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
   back: '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
   plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  down: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
+  up: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>',
 };
 
 function icon(name, cls = "") {
@@ -323,7 +328,7 @@ function connectView() {
     // Said here, before anything is sent, and not only in the policy: the Web Store asks for
     // disclosure in the product itself, and this is the moment somebody decides.
     h("div", { class: "xpriv" }, icon("lock", "s14"),
-      h("p", {}, "This extension talks only to the server you enter here. It sends a tab's contents only after you share that tab. ",
+      h("p", {}, "This extension talks only to the server you enter here and the file storage it uses. It sends a tab's contents only after you share that tab, and a file only when you choose it. ",
         h("a", { href: PRIVACY, target: "_blank", rel: "noopener" }, "Privacy policy"))),
     h("p", { class: "xfine" }, "Works in Chrome, Edge, Brave, Vivaldi, Opera and Arc. Firefox and Safari don't give extensions this kind of access, so they can't be linked."),
   ];
@@ -646,6 +651,157 @@ function alsoShared(others, offline) {
   ];
 }
 
+// ---------------------------------------------------------------- files
+
+let allFiles = false;
+const fileWork = new Map(); // id -> what is being asked about it
+const fileTrouble = new Map(); // id -> why that didn't work
+
+/** Like ask(), but for one file: a server may take its time, and Stop has to keep working meanwhile. */
+async function askAboutFile(type, id) {
+  if (demo) return null;
+  fileWork.set(id, type);
+  fileTrouble.delete(id);
+  render();
+  const res = await chrome.runtime.sendMessage({ type, id }).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
+  fileWork.delete(id);
+  if (res?.state) onState(res.state);
+  if (!res?.ok) fileTrouble.set(id, res?.error ? sentence(res.error) : "That didn't work. Try again.");
+  render();
+  return res?.ok ? res.result : null;
+}
+
+async function saveFile(f) {
+  const saved = await askAboutFile("saveFile", f.id);
+  if (!saved) return;
+  // Whatever the address is on, it answers with a download, so the panel stays where it is.
+  h("a", { href: new URL(saved.url, state.server).href }).click();
+  toast(`Saving “${f.name}” with your downloads.`);
+}
+
+async function dismissFile(f) {
+  if (await askAboutFile("dismissFile", f.id)) toast(`“${f.name}” is still in your dashboard, for a week after it was sent.`);
+}
+
+/** Sent to this computer, by an agent or from the dashboard, and waiting to be saved. */
+function waitingFiles() {
+  const files = state.files ?? [];
+  if (!files.length) return null;
+  const shown = allFiles ? files : files.slice(0, 3);
+  return [
+    h("p", { class: "sec-h" }, "Sent to you", h("span", { class: "cnt" }, String(files.length)),
+      files.length > 3 ? h("button", { class: "btn ghost xs", key: "all-files", "aria-expanded": String(allFiles), onclick: () => { allFiles = !allFiles; render(); } }, allFiles ? "Show fewer" : "Show all") : null),
+    h("ul", { class: "xlist", style: "margin:0;padding:0;list-style:none" }, shown.map((f) => {
+      const working = fileWork.get(f.id);
+      const trouble = fileTrouble.get(f.id);
+      return h("li", { class: "xrow file" },
+        h("span", { class: "fav sm", "aria-hidden": "true" }, icon("file", "s12")),
+        h("div", { class: "m" }, h("p", { class: "t", title: f.name }, f.name),
+          trouble ? h("p", { class: "s bad", role: "alert" }, trouble) : h("p", { class: "s" }, `${sizeText(f.size)} from ${f.from ?? "your dashboard"}`)),
+        h("span", { class: "acts" },
+          h("button", { class: "btn sm", key: `save:${f.id}`, disabled: Boolean(working), "aria-busy": working === "saveFile" ? "true" : null, "aria-label": `Save ${f.name}`, onclick: () => saveFile(f) },
+            working === "saveFile" ? pressed("Saving…") : [icon("down", "s14"), "Save"]),
+          h("button", { class: "btn ghost icon sm", key: `dismiss:${f.id}`, disabled: Boolean(working), "aria-label": `Dismiss ${f.name}`, title: "Dismiss", onclick: () => dismissFile(f) }, icon("x", "s14"))));
+    })),
+  ];
+}
+
+/** Going the other way. Each keeps its own row, painted in place: how far it is changes many times a second. */
+let uploads = [];
+
+const PAINT = {
+  queued: () => ["Waiting for the one before it"],
+  sending: (u) => [`Sending, ${Math.floor(u.share * 100)}%. Keep this panel open.`],
+  sent: () => ["Sent. Your agent can use it now.", "ok"],
+  failed: (u) => [u.error, "bad"],
+};
+
+function paint(u) {
+  const [words, tone] = PAINT[u.step](u);
+  u.words.textContent = words;
+  u.bar.setAttribute("style", `transform:scaleX(${u.share})`);
+  if (u.painted === u.step) return;
+  u.painted = u.step;
+  u.words.className = `s ${tone ?? ""}`;
+  u.words.setAttribute("role", u.step === "failed" ? "alert" : u.step === "sent" ? "status" : "presentation");
+  u.el.className = `xrow file ${u.step}`;
+  u.tile.replaceChildren(icon(u.step === "sent" ? "check" : "file", "s12"));
+  const forget = () => {
+    u.sending?.cancel();
+    uploads = uploads.filter((other) => other !== u);
+    render();
+    sendNext();
+  };
+  u.acts.replaceChildren(...[
+    u.step === "failed" && !u.unreadable ? h("button", { class: "btn sm", onclick: () => { Object.assign(u, { step: "queued", share: 0 }); paint(u); sendNext(); } }, "Try again") : null,
+    h("button", { class: "btn ghost icon sm", "aria-label": `${u.step === "sent" || u.step === "failed" ? "Dismiss" : "Stop sending"} ${u.name}`, title: u.step === "sent" || u.step === "failed" ? "Dismiss" : "Stop sending", onclick: forget }, icon("x", "s14")),
+  ].filter(Boolean));
+}
+
+function uploadRow(file, was = {}) {
+  const u = { file, name: file.name, step: "queued", share: 0, words: h("p", {}), acts: h("span", { class: "acts" }), bar: h("i", {}), tile: h("span", { class: "fav sm", "aria-hidden": "true" }), ...was };
+  u.el = h("li", {}, u.tile, h("div", { class: "m" }, h("p", { class: "t", title: u.name }, u.name), u.words), u.acts, h("span", { class: "xbar", "aria-hidden": "true" }, u.bar));
+  paint(u);
+  return u;
+}
+
+/** One at a time, so the first is there soonest. */
+async function sendNext() {
+  const u = uploads.find((other) => other.step === "queued");
+  if (!u || uploads.some((other) => other.step === "sending")) return;
+  u.step = "sending";
+  paint(u);
+  u.sending = sendFile(u.file, {
+    server: state.server,
+    open: async ({ name, size }) => {
+      const res = await chrome.runtime.sendMessage({ type: "sendFile", name, size });
+      if (!res?.ok) throw new Error(res?.error ? sentence(res.error) : "That didn't work. Try again.");
+      return res.result;
+    },
+    moved: (share) => { u.share = share; paint(u); },
+  });
+  try {
+    await u.sending.done;
+    u.step = "sent";
+  } catch (e) {
+    Object.assign(u, { step: "failed", error: e.message, unreadable: e.unreadable });
+  }
+  u.sending = null;
+  paint(u);
+  sendNext();
+}
+
+function sendAll(files) {
+  // What was sent before makes room for what is sent now.
+  uploads = [...uploads.filter((u) => u.step !== "sent"), ...[...files].map((file) => uploadRow(file))];
+  render();
+  sendNext();
+}
+
+function sendPart() {
+  if (!state.files) return null;
+  const pick = () => {
+    const input = h("input", { type: "file", multiple: true, onchange: () => sendAll(input.files) });
+    input.click();
+  };
+  return [
+    uploads.length ? h("ul", { class: "xlist", style: "margin:0;padding:0;list-style:none" }, uploads.map((u) => u.el)) : null,
+    h("button", { class: "btn block", key: "send-file", onclick: pick }, icon("up", "s14"), "Send a file to your agent"),
+  ];
+}
+
+/** A file dropped anywhere on the panel is sent too. Without this, Chrome would open it here instead. */
+const carriesFiles = (e) => e.dataTransfer?.types.includes("Files");
+function dropping(e) {
+  if (!carriesFiles(e)) return;
+  e.preventDefault();
+  const on = Boolean(state?.files) && e.type !== "drop" && !(e.type === "dragleave" && !e.relatedTarget);
+  e.dataTransfer.dropEffect = state?.files ? "copy" : "none";
+  document.documentElement.classList.toggle("drop", on);
+  if (e.type === "drop" && state?.files) sendAll(droppedFiles(e.dataTransfer));
+}
+for (const type of ["dragenter", "dragover", "dragleave", "drop"]) document.addEventListener(type, dropping);
+
 function pairedView() {
   const offline = state.link === "offline";
   const tab = activeTab;
@@ -673,7 +829,10 @@ function pairedView() {
     noticeCard(),
     offline || (fixing && !here) ? null : here ? airCard(tab, here) : site && !onServer(tab.url, state.host) ? shareCard(tab, site) : cantShareCard(tab),
     offline && !others.length ? h("p", { class: "xfine" }, "Nothing is shared right now. You can share a tab again once the server is back.") : null,
+    // Under the tab in front, so a file arriving never moves Share or Stop from under the pointer.
+    waitingFiles(),
     alsoShared(others, offline),
+    sendPart(),
   ];
 }
 
@@ -820,7 +979,7 @@ function patchActivity(prev, next) {
 const DEMO_TAB = { id: 1, title: "Inbox (3) · Example Mail", url: "https://mail.example.com/inbox" };
 const base = {
   link: "online", host: "tallylamp.example.com", server: "https://tallylamp.example.com", lastServer: null, browserName: "Chrome on macOS", pairing: null, shared: [],
-  error: null, notice: null, noticeKind: null, noticeTabId: null, extensions: null, releaseAt: null, sharedOnce: true,
+  error: null, notice: null, noticeKind: null, noticeTabId: null, extensions: null, releaseAt: null, sharedOnce: true, files: [],
 };
 const now = Date.now();
 const also = [
@@ -834,13 +993,18 @@ const also = [
     activity: [{ id: 5, kind: "open", where: "travel.example.com/flights", n: 1, at: now - 120_000 }, { id: 4, kind: "newtab", n: 1, at: now - 128_000 }],
   },
 ];
+const sentHere = [
+  { id: "a1", name: "Q3 forecast.pdf", size: 1_240_000, from: "Scout" },
+  { id: "a2", name: "signed-agreement-with-every-page-and-both-initials-2026-final.pdf", size: 0, from: null },
+  { id: "a3", name: "a", size: 1, from: "Research assistant for the northern region" },
+];
 const mailShare = { tabId: 1, title: DEMO_TAB.title, url: DEMO_TAB.url, sites: ["mail.example.com"], byAgent: false, since: now - 42_000, activity: [] };
 const DEMOS = {
   unpaired: { ...base, link: "unpaired", host: null, server: null, browserName: null, sharedOnce: false },
   "unpaired-error": { ...base, link: "unpaired", host: null, server: null, browserName: null, sharedOnce: false, error: "Couldn't reach tallylamp.example.com. Check the address, and that the server is running." },
   pairing: { ...base, link: "pairing", browserName: null, sharedOnce: false, pairing: { userCode: "KXQ7-M2PD", expiresAt: now + 582_000, approveUrl: "#" } },
   linked: { ...base, sharedOnce: false },
-  connecting: { ...base, link: "connecting" },
+  connecting: { ...base, link: "connecting", files: null },
   ready: base,
   unshareable: base,
   dashboard: base,
@@ -850,9 +1014,9 @@ const DEMOS = {
     extensions: { id: "abcdefghijklmnopabcdefghijklmnop", site: "mail.example.com", kind: "blocked" },
   },
   "shared-here": { ...base, shared: [{ ...mailShare, activity: [{ id: 7, kind: "key", key: "Enter", n: 1, at: now - 3_000 }, { id: 6, kind: "type", n: 18, at: now - 6_000 }, { id: 5, kind: "click", n: 1, at: now - 14_000 }] }] },
-  "shared-connecting": { ...base, link: "connecting", shared: [mailShare] },
+  "shared-connecting": { ...base, link: "connecting", shared: [mailShare], files: null },
   "shared-elsewhere": { ...base, shared: also },
-  offline: { ...base, link: "offline", shared: also, releaseAt: now + 42_000 },
+  offline: { ...base, link: "offline", shared: also, releaseAt: now + 42_000, files: null },
   notice: { ...base, notice: "You pressed Cancel on Chrome's debugging bar, so sharing stopped.", noticeKind: "cancel", noticeTabId: 1 },
   "notice-left": { ...base, notice: "A shared tab left sheets.example.com for accounts.example.com, so it was handed back.", noticeKind: "left-site", noticeTabId: 2 },
   flagged: {
@@ -860,6 +1024,9 @@ const DEMOS = {
     notice: "Another extension has a frame inside mail.example.com. Chrome let the tab share anyway, which usually means its \"Extensions on chrome-extension:// URLs\" flag is on. Your agent has been kept out of that frame.",
     extensions: { id: "abcdefghijklmnopabcdefghijklmnop", site: "mail.example.com", kind: "flagged" },
   },
+  files: { ...base, files: sentHere.slice(0, 1) },
+  "files-many": { ...base, shared: [mailShare], files: [...sentHere, ...Array.from({ length: 47 }, (_, i) => ({ id: `b${i}`, name: `scan-${i + 1}.png`, size: 80_000 * (i + 1), from: "Scout" }))] },
+  sending: base,
 };
 
 if (demo) {
@@ -873,6 +1040,15 @@ if (demo) {
   justShared = demo === "shared-here";
   justLinked = demo === "linked";
   if (demo === "unpaired-error") typed = "tallylamp.example.com";
+  if (demo === "sending") {
+    uploads = [
+      uploadRow({ name: "passport scan.jpg" }, { step: "sent", share: 1 }),
+      uploadRow({ name: "every-receipt-from-the-trip-to-lisbon-in-one-very-long-file-name.zip" }, { step: "sending", share: 0.42 }),
+      uploadRow({ name: "notes.txt" }),
+      uploadRow({ name: "Photos" }, { step: "failed", error: "It can't be read. If it is a folder, zip it first.", unreadable: true }),
+      uploadRow({ name: "video.mov" }, { step: "failed", error: "The connection dropped." }),
+    ];
+  }
   render();
 } else {
   chrome.runtime.onMessage.addListener((msg) => {

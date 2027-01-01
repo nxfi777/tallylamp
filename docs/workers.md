@@ -64,11 +64,11 @@ The administrator can choose the host when creating a browser in the dashboard,
 and can move one later with **Move to…**, in the browser's ⋯ menu or on its
 page. A running browser is stopped for the copy and started again on the new
 host, and its card shows how much of the profile has been copied. A move copies
-the whole profile, logins and tabs included, then deletes it from the old host.
-If the copy fails, the browser stays where it was, and starts again there if it
-was running. Downloads are not moved. An agent using the browser gets a note on
-its next tool call saying where it went. Agents cannot choose or change where a
-browser runs.
+the whole profile, logins and tabs included, and the browser's
+[files](files.md), then deletes them from the old host. If the copy fails, the
+browser stays where it was, and starts again there if it was running. An agent
+using the browser gets a note on its next tool call saying where it went. Agents
+cannot choose or change where a browser runs.
 
 Each browser's card and page name its worker. The API reports it as `worker`
 on a browser, and `GET /api/v1/workers` lists the workers.
@@ -111,10 +111,14 @@ Some features reach the worker in their own way:
   the worker asks for a private address, the worker checks with the main
   instance, which carries the traffic if a tunnel is bound to that address.
   Public sites never wait on that check.
-- **`upload_file`.** It takes a file from the main instance's temp directory,
-  as it does for a browser there, and copies it to the worker before Chrome
-  gets it. Up to 512 MB per file. The copies are deleted when the browser
-  stops.
+- **Files.** Chrome downloads to the worker's disk, and a file sent to the
+  browser is kept there too. The main instance fetches one over the private
+  network when somebody downloads it, so links and the **Files** tab work as
+  they do there.
+- **`upload_file`.** Given the name of one of the browser's files, it uses the
+  copy on the worker. A path in the main instance's temp directory works as it
+  does for a browser there: the file is copied to the worker first, up to
+  512 MB each. The copies are deleted when the browser stops.
 
 The live view, takeover, guest links, lending, recording and per-browser
 proxies all work as they do on the main instance.

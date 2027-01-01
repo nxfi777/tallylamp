@@ -1,15 +1,15 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { startTestServer, json, type TestCtx } from "./helpers.js";
 import { getDb } from "../src/db.js";
-import { profileDir } from "../src/config.js";
+import { downloadDir, filesDir, profileDir } from "../src/config.js";
 import { allocatePort } from "../src/chrome.js";
 import { browserWsUrl, CdpClient, listPages } from "../src/cdp.js";
 import { createAgent, DEFAULT_AGENT_SCOPES } from "../src/auth.js";
-import { makeJoinToken, parseJoinToken, startWorker, WorkerFatal } from "../src/worker.js";
+import { makeJoinToken, parseJoinToken, startWorker, uploadStaging, WorkerFatal } from "../src/worker.js";
 import { hub, type TallyEvent } from "../src/events.js";
 import { forwardHttp } from "../src/relay.js";
 
@@ -230,6 +230,119 @@ describe("workers", () => {
     assert.equal(readFileSync(path.join(profileDir(row.id), "Default", "Cookies"), "utf8"), "signed-in");
     assert.equal(existsSync(there), false);
     assert.equal(ctx.browsers.row(row.id).worker_id, null);
+  });
+
+  it("takes a browser's files along when it moves, and keeps those that were left there", async () => {
+    const other = await addWorker("worker-files");
+    const row = await browserOn(null, "carrier");
+    const on = (w: Worker | null) => (w ? path.join(w.dataDir, "downloads", row.id) : downloadDir(row.id));
+    const names = (w: Worker | null) => (existsSync(on(w)) ? readdirSync(on(w)).sort() : null);
+    mkdirSync(on(null), { recursive: true });
+    writeFileSync(path.join(on(null), "report.pdf"), "from the main instance");
+    const link = (await ctx.browsers.files.link(admin, row.id, "report.pdf")).link.url;
+
+    await ctx.browsers.moveTo(row.id, worker.identity.workerId, admin);
+    assert.deepEqual([names(null), names(worker)], [null, ["report.pdf"]]);
+    assert.equal(await (await fetch(link)).text(), "from the main instance", "its links moved with it");
+    writeFileSync(path.join(on(worker), "second.txt"), "from a worker");
+    await ctx.browsers.moveTo(row.id, other.identity.workerId, admin);
+    assert.deepEqual([names(worker), names(other)], [null, ["report.pdf", "second.txt"]]);
+    // A file it somehow still has there under the same name is not replaced.
+    mkdirSync(on(null), { recursive: true });
+    writeFileSync(path.join(on(null), "report.pdf"), "another one");
+    await ctx.browsers.moveTo(row.id, null, admin);
+    assert.deepEqual([names(other), names(null)], [null, ["report (1).pdf", "report.pdf", "second.txt"]]);
+    assert.equal(readFileSync(path.join(on(null), "report.pdf"), "utf8"), "another one");
+    // One that never downloaded anything has nothing to bring.
+    const empty = await browserOn(worker.identity.workerId, "empty-handed");
+    await ctx.browsers.moveTo(empty.id, null, admin);
+    assert.equal(existsSync(downloadDir(empty.id)), false);
+    await other.close();
+    ctx.browsers.workers.remove(other.identity.workerId, admin);
+  });
+
+  it("works on the files of a worker's browser from here, whether or not it is running", async () => {
+    const row = await browserOn(worker.identity.workerId, "filer");
+    const { files } = ctx.browsers;
+    const there = path.join(worker.dataDir, "downloads", row.id);
+    assert.deepEqual(await files.list(admin, row.id), { files: [], more: 0 });
+    mkdirSync(there, { recursive: true });
+    writeFileSync(path.join(there, "a page's.txt"), "0123456789");
+
+    const at = `${ctx.url}/api/v1/browsers/${row.id}/files/${encodeURIComponent("a page's.txt")}`;
+    const some = await fetch(`${at}/content`, { headers: { Cookie: ctx.cookie, Range: "bytes=2-4" } });
+    assert.deepEqual([some.status, await some.text(), some.headers.get("content-range")], [206, "234", "bytes 2-4/10"]);
+    assert.match(some.headers.get("content-disposition")!, /^attachment; filename="a page's\.txt"/);
+    const head = await fetch(`${at}/content`, { method: "HEAD", headers: { Cookie: ctx.cookie } });
+    assert.deepEqual([head.status, head.headers.get("content-length")], [200, "10"]);
+    const url = (await files.link(admin, row.id, "a page's.txt")).link.url;
+    assert.equal(await (await fetch(url)).text(), "0123456789");
+
+    const up = files.send(admin, row.id, { name: "a page's.txt", size: 4 });
+    const sent = await json(up.url, { method: "PUT", body: "mine" });
+    assert.deepEqual(sent.body, { name: "a page's (1).txt", received: 4, size: 4, done: true });
+    assert.equal(readFileSync(path.join(there, "a page's (1).txt"), "utf8"), "mine");
+    assert.deepEqual([readdirSync(filesDir()), readdirSync(path.join(worker.dataDir, "files"))], [[], []], "nothing is left on the way");
+    assert.deepEqual((await files.list(admin, row.id)).files.map((f) => [f.name, f.from.type]).sort(), [["a page's (1).txt", "admin"], ["a page's.txt", "page"]]);
+
+    // For upload_file it is copied on the worker, where its Chrome can read it.
+    const staged = await files.forUpload(admin, row.id, "a page's (1).txt");
+    assert.ok(staged.startsWith(uploadStaging(row.id)), staged);
+    assert.equal(readFileSync(staged, "utf8"), "mine");
+    await files.remove(admin, row.id, "a page's (1).txt");
+    assert.deepEqual(readdirSync(there), ["a page's.txt"]);
+    await assert.rejects(files.remove(admin, row.id, "a page's (1).txt"), (e: { status?: number }) => e.status === 404);
+    await ctx.browsers.destroy(row.id, admin);
+    assert.equal(existsSync(there), false);
+  });
+
+  it("keeps a file that could not reach its worker, to try again without sending it again", async () => {
+    const { token } = ctx.browsers.workers.createJoinToken(admin);
+    const away = await addWorker("worker-away", token);
+    const row = await browserOn(away.identity.workerId, "patient");
+    const up = ctx.browsers.files.send(admin, row.id, { name: "kept.txt", size: 4 });
+    mkdirSync(path.join(away.dataDir, "downloads", row.id), { recursive: true });
+    writeFileSync(path.join(away.dataDir, "downloads", row.id, "shared.txt"), "shared");
+    const link = (await ctx.browsers.files.link(admin, row.id, "shared.txt")).link.url;
+    await away.close();
+    const failed = await json(up.url, { method: "PUT", body: "kept" });
+    assert.equal(failed.status, 409);
+    assert.match(JSON.stringify(failed.body), /Worker worker-away cannot be reached/);
+    assert.deepEqual((await json(up.url)).body, { name: "kept.txt", received: 4, size: 4, done: false });
+    // Whoever has the link is told to come back, not what this instance is made of.
+    for (const Accept of ["text/html", "*/*"]) {
+      const res = await fetch(`${link}?dl=1`, { headers: { Accept } });
+      const said = await res.text();
+      assert.deepEqual([res.status, res.headers.get("content-disposition")], [503, null]);
+      assert.match(said, /can.t be reached right now/);
+      assert.ok(!said.includes("worker-away"), said);
+    }
+
+    const back = await startWorker({ dataDir: away.dataDir, host: "127.0.0.1", port: away.port, join: token, selfUrl: away.url, name: away.name });
+    await ctx.browsers.workers.poll();
+    assert.deepEqual((await json(`${up.url}/done`, { method: "POST" })).body, { name: "kept.txt", received: 4, size: 4, done: true });
+    assert.equal(readFileSync(path.join(away.dataDir, "downloads", row.id, "kept.txt"), "utf8"), "kept");
+    assert.equal(await (await fetch(link)).text(), "shared");
+    await ctx.browsers.destroy(row.id, admin);
+    await back.close();
+    ctx.browsers.workers.remove(away.identity.workerId, admin);
+  });
+
+  it("says so when it is the worker's disk that has no room for a file", async () => {
+    const row = await browserOn(worker.identity.workerId, "full");
+    const up = ctx.browsers.files.send(admin, row.id, { name: "large.iso", size: 4 });
+    const real = globalThis.fetch;
+    const noRoom = { error: { code: "disk_full", message: "there is not enough room left on the disk for this file" } };
+    globalThis.fetch = (async (url: string, init?: RequestInit) =>
+      (init?.method === "PUT" && url.startsWith(worker.url) ? Response.json(noRoom, { status: 507 }) : real(url, init))) as typeof fetch;
+    try {
+      const res = await json(up.url, { method: "PUT", body: "full" });
+      assert.equal(res.status, 507);
+      assert.match(JSON.stringify(res.body), /Worker worker-a: there is not enough room left/);
+    } finally {
+      globalThis.fetch = real;
+    }
+    await ctx.browsers.destroy(row.id, admin);
   });
 
   it("leaves a running browser running where it was when its move fails", async () => {
