@@ -345,6 +345,25 @@ describe("workers", () => {
     await ctx.browsers.destroy(row.id, admin);
   });
 
+  it("says which release a worker runs when that is too old to have files", async () => {
+    const row = await browserOn(worker.identity.workerId, "on an old one");
+    const { state } = (ctx.browsers.workers as unknown as { live: Map<string, { state: { version: string } }> }).live.get(worker.identity.workerId)!;
+    const now = state.version;
+    const real = globalThis.fetch;
+    // What a server says of an address it does not have: nothing a person can use.
+    globalThis.fetch = (async (url: string, init?: RequestInit) =>
+      (url.startsWith(worker.url) ? new Response("<pre>Cannot GET</pre>", { status: 404 }) : real(url, init))) as typeof fetch;
+    state.version = "0.13.5";
+    try {
+      const res = await json(`${ctx.url}/api/v1/browsers/${row.id}/files`, { headers: { Cookie: ctx.cookie } });
+      assert.match(JSON.stringify(res.body), /Worker worker-a runs 0\.13\.5 and this instance runs .*Deploy the same release on both/);
+    } finally {
+      state.version = now;
+      globalThis.fetch = real;
+    }
+    await ctx.browsers.destroy(row.id, admin);
+  });
+
   it("leaves a running browser running where it was when its move fails", async () => {
     const dead = await addWorker("worker-dead");
     const row = (await browserOn(null, "stayer"));

@@ -364,6 +364,9 @@ export class Workers {
     if (status === 401) {
       return Err.browserUnavailable(`Worker ${w.name} refused this instance. It may have joined another one; remove it here and add it again.`);
     }
+    // One on another release may not know this call, and its answer then explains nothing.
+    const problem = json.error ? null : this.unusable(w);
+    if (problem) return Err.browserUnavailable(problem);
     if (json.error?.code === "fleet_full") return Err.fleetFull(message);
     if (json.error?.code === "not_found") return Err.notFound(message);
     if (json.error?.code === "disk_full") return new AppError("disk_full", `Worker ${w.name}: ${message}`, 507);
