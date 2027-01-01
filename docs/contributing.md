@@ -30,6 +30,8 @@
   proxy failure. Proxy credentials must not reach public views, logs, or Chrome
   arguments. Settings belong to the browser, not its profile template; edits
   require a stopped browser and owner/admin permission. See [proxies](proxies.md).
+- Never call `Input.setIgnoreInputEvents` from the viewer. Chrome applies it to every
+  DevTools session, so an agent's clicks are lost while somebody watches.
 - `TALLYLAMP_FAKE_CHROME=1` is for tests. Do not ship it.
 - Refresh `docs/research.md` if you bump Chrome, chrome-devtools-mcp, or the
   MCP SDK; run `npm test` and the realism job.

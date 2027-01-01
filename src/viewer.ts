@@ -1216,8 +1216,10 @@ async function runViewer(
       // move: it is the window we owe a restore to.
       windowId = undefined;
       cursorWorld = undefined;
+      // Never Input.setIgnoreInputEvents for a viewer that only watches. Chrome applies it to every
+      // session, so the agent's clicks would be lost while somebody looks on, and nothing would say
+      // so. What a watcher sends is refused further down.
       await cdp!.send("Page.enable", {}, sid);
-      await cdp!.send("Input.setIgnoreInputEvents", { ignore: mode !== "control" }, sid).catch(noop);
       await startCast(sid);
       if (!castPaused) await primeFrame(sid, my);
       pushTabs();

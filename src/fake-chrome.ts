@@ -230,7 +230,7 @@ function attachCdp(ws: WebSocket) {
       ok({});
       return;
     }
-    if (msg.method === "Page.screencastFrameAck" || msg.method === "Page.enable" || msg.method === "Runtime.enable" || msg.method === "Page.stopScreencast" || msg.method === "Input.setIgnoreInputEvents" || msg.method.startsWith("Input.")) {
+    if (msg.method === "Page.screencastFrameAck" || msg.method === "Page.enable" || msg.method === "Runtime.enable" || msg.method === "Page.stopScreencast" || msg.method.startsWith("Input.")) {
       ok({});
       return;
     }

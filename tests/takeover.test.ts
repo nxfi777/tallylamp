@@ -357,6 +357,17 @@ describe("viewer tab strip and 1:1 window", () => {
     }
   });
 
+  it("never has Chrome ignore input for a watcher, which would lose the agent's clicks too", async () => {
+    const { ws } = await openSocket("watch");
+    try {
+      await settle();
+      assert.ok(fakeCdpCalls.some((c) => c.method === "Page.startScreencast"), "the watcher is being shown the page");
+      assert.equal(fakeCdpCalls.filter((c) => c.method === "Input.setIgnoreInputEvents").length, 0);
+    } finally {
+      ws.close();
+    }
+  });
+
   it("a watch socket cannot resize the window or switch the tab", async () => {
     const { ws } = await openSocket("watch");
     try {
