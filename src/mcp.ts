@@ -201,13 +201,15 @@ export const LIFECYCLE_TOOLS: Tool[] = [
   },
   {
     name: "tallylamp_desktop_action",
-    description: "Operate extension popups, side panels or Chrome's native UI. First inspect a fresh tallylamp_desktop_screenshot. Requires agentDesktopEnabled on your owned browser and stops on human takeover. If permission is off, ask the user to open this browser in the dashboard > Settings > Extensions > Allow agent control, explain the full native UI and host-file access, then wait for approval. Send one atomic action at a time, then inspect the result. x/y are full screen coordinates, not downscaled image pixels. key takes keys such as ['Control','l'] or ['Enter']; type sends up to 2048 characters. openExtensions opens chrome://extensions/. This is privileged full-browser access, not an extension-only sandbox. Only install/remove extensions or change permissions when the user explicitly asks. Cannot enable its own permission or extension support.",
+    description: "Operate extension popups, side panels or Chrome's native UI. First inspect a fresh tallylamp_desktop_screenshot. Requires agentDesktopEnabled on your owned browser and stops on human takeover. If permission is off, ask the user to open this browser in the dashboard > Settings > Extensions > Allow agent control, explain the full native UI and host-file access, then wait for approval. Send one atomic action at a time, then inspect the result. x/y are full screen coordinates, not downscaled image pixels. drag presses the button at the first point of path, follows it and releases at the last. key takes keys such as ['Control','l'] or ['Enter']; type sends up to 2048 characters. openExtensions opens chrome://extensions/. This is privileged full-browser access, not an extension-only sandbox. Only install/remove extensions or change permissions when the user explicitly asks. Cannot enable its own permission or extension support.",
     inputSchema: { type: "object", additionalProperties: false, required: ["action"], properties: {
       browserId: { type: "string", description: "Defaults to the bound browser." },
-      action: { type: "string", enum: ["click", "move", "scroll", "type", "key", "openExtensions"] },
+      action: { type: "string", enum: ["click", "move", "drag", "scroll", "type", "key", "openExtensions"] },
       x: { type: "number", minimum: 0 }, y: { type: "number", minimum: 0 },
       button: { type: "string", enum: ["left", "middle", "right"] }, doubleClick: { type: "boolean" },
       deltaX: { type: "number" }, deltaY: { type: "number" },
+      path: { type: "array", minItems: 2, maxItems: 64, description: "drag only: where the pointer goes with the button held, first point to last, evenly spaced in time.", items: { type: "object", additionalProperties: false, required: ["x", "y"], properties: { x: { type: "number", minimum: 0 }, y: { type: "number", minimum: 0 } } } },
+      durationMs: { type: "number", minimum: 0, maximum: 2000, description: "drag only: how long the whole drag takes. Default 300." },
       text: { type: "string", minLength: 1, maxLength: 2048 },
       keys: { type: "array", minItems: 1, maxItems: 4, items: { type: "string" } },
     } },

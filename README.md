@@ -283,7 +283,8 @@ keep whatever you already chose. Turning the toggle off still wins. This does
 not enable extensions.
 
 The agent uses `tallylamp_desktop_screenshot`, then `tallylamp_desktop_action`.
-Coordinates are screen pixels, not the downscaled image. Human control stops
+Coordinates are screen pixels, not the downscaled image. An action can click with
+any button, move, drag along a path, scroll, type or press keys. Human control stops
 these tools. If `agentDesktopEnabled` is false, the agent is told to ask you to
 turn the toggle on and wait. Limits and the API are in the
 [user guide](docs/usage.md#chrome-extensions-and-full-browser).

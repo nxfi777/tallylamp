@@ -15,6 +15,12 @@ type Command = { args: string[]; release: string[] };
 /** Browsers with a native input operation running. Screenshots only read, so they never take it. */
 const busy = new Set<string>();
 
+const DRAG_POINTS = 64;
+/** Under the 3 s limit on one native operation, with room for xdotool to start. */
+const DRAG_MAX_MS = 2000;
+/** Pages tell a drag from a click by what happens between the press and the first move. */
+const DRAG_HOLD_S = "0.040";
+
 /** Atomic actions only: agents cannot leave keys/buttons pressed across tool calls. */
 export function agentDesktopCommand(input: Action, size: { width: number; height: number }): Command {
   const move = () => {
@@ -30,6 +36,25 @@ export function agentDesktopCommand(input: Action, size: { width: number; height
     // xdotool waits --delay after every click, the last one included, so only a double click has one.
     const double = input.doubleClick === true;
     return { args: [...move(), "click", "--repeat", double ? "2" : "1", "--delay", double ? "80" : "0", b], release: ["mouseup", b] };
+  }
+  if (input.action === "drag") {
+    // Press, follow the path, release: one command, so the button never outlives the call.
+    const button = input.button ?? "left";
+    if (button !== "left" && button !== "middle" && button !== "right") throw Err.invalid("invalid mouse button");
+    const b = { left: "1", middle: "2", right: "3" }[button];
+    if (!Array.isArray(input.path) || input.path.length < 2 || input.path.length > DRAG_POINTS) throw Err.invalid(`path must be 2 to ${DRAG_POINTS} points, for example [{"x":10,"y":10},{"x":200,"y":10}]`);
+    const durationMs = input.durationMs ?? 300;
+    if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0 || durationMs > DRAG_MAX_MS) throw Err.invalid(`durationMs must be 0 to ${DRAG_MAX_MS}`);
+    const [from, ...rest] = input.path.map((point: { x?: unknown; y?: unknown } | null) => {
+      const args = desktopInput({ type: "mouse", event: "mouseMoved", x: point?.x, y: point?.y }, size);
+      if (!args) throw Err.invalid("every point in path must be within the screenshot's screenWidth and screenHeight");
+      return args;
+    });
+    const pause = ["sleep", (durationMs / rest.length / 1000).toFixed(3)];
+    return {
+      args: [...from!, "mousedown", b, "sleep", DRAG_HOLD_S, ...rest.flatMap((to) => [...pause, ...to]), "sleep", DRAG_HOLD_S, "mouseup", b],
+      release: ["mouseup", b],
+    };
   }
   if (input.action === "scroll") {
     move();
