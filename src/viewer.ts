@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocketServer, WebSocket } from "ws";
 import { adminPrincipal, sha256 } from "./auth.js";
 import { config, trustedOrigins } from "./config.js";
@@ -8,6 +9,7 @@ import { CdpClient } from "./cdp.js";
 import { readPidLimit } from "./host-limits.js";
 import type { BrowserManager } from "./browsers.js";
 import { AppError } from "./errors.js";
+import { FIELD_PROBE, safeFields } from "./viewer-fields.js";
 import { log } from "./log.js";
 import { hub } from "./events.js";
 import { parseSize } from "./chrome.js";
@@ -164,7 +166,7 @@ export function attachViewerUpgrade(server: import("node:http").Server, browsers
 }
 
 /** What a guest may send from a control viewer regardless of its navigation allowance. */
-const GUEST_INPUT = new Set(["mouse", "key", "paste", "scroll", "reload", "historyGo", "viewport"]);
+const GUEST_INPUT = new Set(["mouse", "key", "keys", "paste", "scroll", "reload", "historyGo", "viewport", "fields"]);
 /** Not "back" and "forward": those buttons walk the tab's history, which has its own rule. */
 const GUEST_BUTTONS = new Set([undefined, "none", "left", "middle", "right"]);
 /** Tabs a guest may have open before newTab stops working. */
@@ -339,7 +341,19 @@ export function mouseInput(msg: Record<string, unknown>, tracked: number): { eve
  * data: URL would put a page of base64 in the address bar. The document is removed again when
  * control returns to the agent, so an agent never evaluates against a page it did not expect.
  */
-function startPageScript(name: string, project: string, purpose: string): string {
+function startPageScript(name: string, project: string, purpose: string, touch: boolean): string {
+  const tips = touch ? [
+    "<b>Type an address or a search</b> in the bar above.",
+    "Tap a text field and your keyboard opens.",
+    "<b>Help</b> in the bar below shows how to scroll, right click and drag.",
+    "<b>Return to agent</b> hands the browser back. In another app you keep it for five minutes.",
+  ] : [
+    "<b>Type an address or a search</b> in the bar above.",
+    "Click the page before you type. That is what puts your keyboard into this browser.",
+    "<kbd>Esc</kbd> takes your keyboard back. To send an Esc to the page instead, use <b>Send Esc</b>.",
+    "Paste works. Your clipboard is typed into whatever has focus here.",
+    "<b>Return to agent</b> hands the browser back. Closing this tab does the same.",
+  ];
   const html = `<div id="tallylamp-start">
   <div class="tl-card">
     <div class="tl-mark" aria-hidden="true">
@@ -350,13 +364,7 @@ function startPageScript(name: string, project: string, purpose: string): string
     </div>
     <h1></h1>
     <p class="tl-sub"></p>
-    <ul class="tl-tips">
-      <li><b>Type an address or a search</b> in the bar above.</li>
-      <li>Click the page before you type. That is what puts your keyboard into this browser.</li>
-      <li><kbd>Esc</kbd> takes your keyboard back. To send an Esc to the page instead, use <b>Send Esc</b>.</li>
-      <li>Paste works. Your clipboard is typed into whatever has focus here.</li>
-      <li><b>Return to agent</b> hands the browser back. Closing this tab does the same, on a timer.</li>
-    </ul>
+    <ul class="tl-tips">${tips.map((tip) => `<li>${tip}</li>`).join("")}</ul>
   </div>
 </div>`;
   const css = `*{box-sizing:border-box}
@@ -444,6 +452,25 @@ const CURSOR_PROBE = `(function(x, y) {
   return c.length > 200 ? "default" : c;
 })`;
 
+/** What a person does in the page, which waits for the typing it was meant to come after. */
+const PAGE_INPUT = new Set(["mouse", "key", "keys", "paste", "scroll"]);
+/** As many keys as a phone sends in one go. */
+const KEYS_MAX = 300;
+/**
+ * A page that moves on to its next box often does that just after the key, in a timer of its own.
+ * This one is set later, so it is done later too, however busy the page is.
+ */
+const PAGE_RESTED = `(function() { return new Promise((done) => setTimeout(done, 0)); })`;
+/** And for one that takes a moment longer over it. */
+const KEY_REST_MS = 10;
+
+/** The view's size in the pixels CDP counts in, which a page that is zoomed in has fewer of. */
+const PAGE_SIZE = `(function() {
+  const zoom = outerWidth / innerWidth;
+  const by = Math.abs(zoom - 1) > 0.05 ? zoom : 1;
+  return [innerWidth * by, innerHeight * by];
+})`;
+
 async function runViewer(
   ws: WebSocket,
   _req: IncomingMessage,
@@ -453,6 +480,7 @@ async function runViewer(
   principal: ViewerPrincipal,
 ) {
   const guest = principal.kind === "guest" ? principal.guest : null;
+  const leaseHolder = guest ? { guestId: guest.id } : ("admin" as const);
   let cdp: CdpClient | null = null;
   // The CDP session string for the tab being streamed. Distinct from a screencast frame's
   // numeric ack id, which the old code also called `sessionId` four lines apart.
@@ -488,6 +516,8 @@ async function runViewer(
   // Which targets carry the injected start page. A boolean was not enough: switching tabs left
   // a copy behind on every tab it had ever dressed, and only the last one was ever cleaned.
   const startPageTargets = new Set<string>();
+  /** Driven with a finger, which the start page's advice depends on. */
+  let byTouch = false;
   // Targets already sent to Target.closeTarget. `targets` is only pruned when Chrome answers,
   // so without this two closes in one batch both see two tabs and shut the browser down.
   const closing = new Set<string>();
@@ -496,10 +526,19 @@ async function runViewer(
   let tabLast = Date.now();
   /** Mouse buttons the operator holds, as `buttons` bits (mouseInput). */
   let heldButtons = 0;
-  let cursorWorld: number | undefined;
+  /** Keys sent in one go are still being typed, and what was sent after them waits here. */
+  let typingKeys = false;
+  const afterKeys: Array<{ type: string; [k: string]: unknown }> = [];
+  /** Our own JavaScript world in the page, and the session it was made on (see inPage). */
+  let world: { session: string; id: number } | undefined;
   let cursorBusy = false;
   let lastCursorAt = 0;
   let lastCursor = "";
+  /** A view driven by finger asked where the page's text fields are (viewer-fields.ts). */
+  let wantFields = false;
+  let fieldsBusy = false;
+  let lastFieldsAt = 0;
+  let lastFields = "";
   /** A page's "choose a file", until the operator has answered it (takeChoosers). */
   let chooser: { id: number; session: string; node: number; multiple: boolean } | null = null;
   let choosersSeen = 0;
@@ -763,9 +802,14 @@ async function runViewer(
     /** Acks owed to Chrome for frames we dropped. Paid on the same cycle as the sent one, so
      *  Chrome's three-frame window throttles it to our drain rate instead of running free. */
     const owed: Array<{ id: number; session: string }> = [];
+    /** Frames Chrome has had no answer for. With a few of those out it drops what comes next, so
+     *  the last change of a busy moment may never have been sent (see refine). */
+    let unacked = 0;
+    let missed = false;
 
     const ackFrame = (id: number | undefined, session: string): void => {
       if (id === undefined) return;
+      unacked -= 1;
       void cdp?.send("Page.screencastFrameAck", { sessionId: id }, session).catch(noop);
     };
 
@@ -849,11 +893,14 @@ async function runViewer(
      * captureScreenshot accepts webp; the fallback covers builds where it does not.
      */
     const refine = async (): Promise<void> => {
-      if (mode !== "control" || refined || castPaused || !cdp || !pageSession) return;
-      if (writing || pending) return;
+      // A watcher gets one too, after a moment in which Chrome may have dropped the last change.
+      // Otherwise it would be left looking at a page that has moved on.
+      if ((mode !== "control" && !missed) || refined || castPaused || !cdp || !pageSession) return;
+      if (writing || pending) return armSettle();
       const sid = pageSession;
       const my = epoch;
       refined = true;
+      missed = false;
       try {
         let shot: { data?: string } | undefined;
         if (webpOk) {
@@ -885,6 +932,7 @@ async function runViewer(
           timers.delete(settleTimer!);
           settleTimer = undefined;
           void refine();
+          if (wantFields) void probeFields();
         }, 260),
       );
     };
@@ -905,7 +953,10 @@ async function runViewer(
         if (pending.ackId !== undefined) owed.push({ id: pending.ackId, session: pending.session });
         dropped += 1;
       }
+      if (ackId !== undefined && ++unacked > 1) missed = true;
       armSettle();
+      // A page that never settles still gets looked at.
+      if (wantFields && Date.now() - lastFieldsAt > 1000) void probeFields();
       pending = {
         buf: Buffer.from(data, "base64"),
         w: Math.round(md?.deviceWidth ?? content.width),
@@ -1031,6 +1082,53 @@ async function runViewer(
         .catch((e) => log.warn("viewer resume failed", { error: (e as Error).message }));
     };
 
+    /** Call one of our own functions in the page, in a world its scripts cannot see or reach. */
+    const inPage = async (sid: string, functionDeclaration: string, args: unknown[] = []): Promise<unknown> => {
+      try {
+        if (world?.session !== sid) {
+          const { frameTree } = (await cdp!.send("Page.getFrameTree", {}, sid)) as {
+            frameTree: { frame: { id: string } };
+          };
+          const { executionContextId } = (await cdp!.send(
+            "Page.createIsolatedWorld",
+            { frameId: frameTree.frame.id, worldName: "tallylamp-viewer", grantUniveralAccess: false },
+            sid,
+          )) as { executionContextId: number };
+          world = { session: sid, id: executionContextId };
+        }
+        const res = (await cdp!.send(
+          "Runtime.callFunctionOn",
+          {
+            functionDeclaration,
+            executionContextId: world.id,
+            arguments: args.map((value) => ({ value })),
+            returnByValue: true,
+            awaitPromise: true,
+          },
+          sid,
+        )) as { result?: { value?: unknown } };
+        return res.result?.value;
+      } catch (e) {
+        // A navigation destroys the world; drop it and let the next call rebuild one.
+        world = undefined;
+        throw e;
+      }
+    };
+
+    /**
+     * Ask the page how large it is. What this socket was going to ask for is only a guess: an
+     * agent, or somebody at another screen, may have resized the window since it was launched, and
+     * a page that is not repainting sends no frame to correct it. Not waited for longer than a
+     * moment, because a page showing an alert answers nothing.
+     */
+    const measure = async (sid: string): Promise<void> => {
+      const late = new Promise<null>((ok) => setTimeout(() => ok(null), 400).unref());
+      const said = await Promise.race([inPage(sid, PAGE_SIZE).catch(() => null), late]);
+      const [width, height] = Array.isArray(said) ? said.map(Number) : [];
+      if (!(width! >= 1 && height! >= 1) || pageSession !== sid) return;
+      content = { width: Math.round(Math.min(width!, screen.width)), height: Math.round(Math.min(height!, screen.height)) };
+    };
+
     /**
      * Page.startScreencast only emits on a compositor update, so a page that is not
      * repainting (an error page, a finished render) leaves the viewer blank — sometimes for
@@ -1129,7 +1227,7 @@ async function runViewer(
       try {
         await cdp!.send(
           "Runtime.evaluate",
-          { expression: startPageScript(name, project, purpose), returnByValue: true },
+          { expression: startPageScript(name, project, purpose, byTouch), returnByValue: true },
           sid,
         );
         startPageTargets.add(targetId);
@@ -1252,13 +1350,14 @@ async function runViewer(
       // The cached windowId belongs to the old session. `resizedWindowId` deliberately does not
       // move: it is the window we owe a restore to.
       windowId = undefined;
-      cursorWorld = undefined;
+      world = undefined;
       // Never Input.setIgnoreInputEvents for a viewer that only watches. Chrome applies it to every
       // session, so the agent's clicks would be lost while somebody looks on, and nothing would say
       // so. What a watcher sends is refused further down.
       await cdp!.send("Page.enable", {}, sid);
       chooser = null;
       if (holdsLease()) await takeChoosers(true, sid);
+      await measure(sid);
       await startCast(sid);
       if (!castPaused) await primeFrame(sid, my);
       pushTabs();
@@ -1546,39 +1645,89 @@ async function runViewer(
       const sid = pageSession;
       void (async () => {
         try {
-          if (cursorWorld === undefined) {
-            const { frameTree } = (await cdp!.send("Page.getFrameTree", {}, sid)) as {
-              frameTree: { frame: { id: string } };
-            };
-            const { executionContextId } = (await cdp!.send(
-              "Page.createIsolatedWorld",
-              { frameId: frameTree.frame.id, worldName: "tallylamp-viewer", grantUniveralAccess: false },
-              sid,
-            )) as { executionContextId: number };
-            cursorWorld = executionContextId;
-          }
-          const res = (await cdp!.send(
-            "Runtime.callFunctionOn",
-            {
-              functionDeclaration: CURSOR_PROBE,
-              executionContextId: cursorWorld,
-              arguments: [{ value: x }, { value: y }],
-              returnByValue: true,
-            },
-            sid,
-          )) as { result?: { value?: string } };
-          const cursor = safeCursor(res.result?.value);
+          const cursor = safeCursor(await inPage(sid, CURSOR_PROBE, [x, y]));
           if (cursor !== lastCursor && pageSession === sid) {
             lastCursor = cursor;
             send({ type: "cursor", cursor });
           }
         } catch {
-          // A navigation destroys the world; drop it and let the next move rebuild one.
-          cursorWorld = undefined;
+          // The next move asks again.
         } finally {
           cursorBusy = false;
         }
       })();
+    };
+
+    const probeFields = async (): Promise<void> => {
+      const sid = pageSession;
+      if (fieldsBusy || castPaused || !sid || !holdsLease()) return;
+      fieldsBusy = true;
+      lastFieldsAt = Date.now();
+      try {
+        // Twice, because the first call after a navigation finds its world gone, and a page that
+        // has finished drawing gives no later chance.
+        const fields = safeFields(await inPage(sid, FIELD_PROBE).catch(() => inPage(sid, FIELD_PROBE)));
+        const said = JSON.stringify(fields);
+        if (said === lastFields || pageSession !== sid) return;
+        lastFields = said;
+        send({ type: "fields", fields });
+      } catch (e) {
+        log.debug("viewer field probe failed", { error: (e as Error).message });
+      } finally {
+        fieldsBusy = false;
+      }
+    };
+
+    /** One key going down or up. Settles once the page has dealt with it. */
+    const pressKey = (key: Record<string, unknown>): Promise<unknown> =>
+      cdp!
+        .send(
+          "Input.dispatchKeyEvent",
+          {
+            type: key.event ?? "keyDown",
+            key: key.key,
+            code: key.code,
+            text: key.text,
+            unmodifiedText: key.text,
+            // Chrome ignores a key with no text unless it carries a virtual key code, which is
+            // why Enter, Tab, Backspace and the arrows used to do nothing in the remote page.
+            windowsVirtualKeyCode: typeof key.windowsVirtualKeyCode === "number" ? key.windowsVirtualKeyCode : undefined,
+            nativeVirtualKeyCode: typeof key.windowsVirtualKeyCode === "number" ? key.windowsVirtualKeyCode : undefined,
+            location: typeof key.location === "number" ? key.location : undefined,
+            isKeypad: key.isKeypad === true ? true : undefined,
+            modifiers: typeof key.modifiers === "number" ? key.modifiers : undefined,
+            // A Mac's Chrome takes its editing shortcuts from the system, which never sees a
+            // key sent this way, so this one is also asked for by name.
+            commands: key.command === "selectAll" ? ["selectAll"] : undefined,
+          },
+          pageSession,
+        )
+        .catch(noop);
+
+    /**
+     * Several keys in one go: a code a phone filled in, or a word it put right. Each waits until
+     * the page has dealt with the one before. A page that splits a code into six boxes moves on
+     * between them, and a busy one lost the digits that came while it was still on the last.
+     */
+    const typeKeys = async (keys: unknown[]): Promise<void> => {
+      typingKeys = true;
+      // A page with an alert open answers nothing. What is left is then sent at once, not lost.
+      let answers = true;
+      for (const key of keys as Array<Record<string, unknown> | null>) {
+        const sid = pageSession;
+        if (!sid || !holdsLease()) break;
+        lastInputAt = Date.now();
+        const struck = Promise.all([
+          pressKey({ ...key, event: key?.text ? "keyDown" : "rawKeyDown" }),
+          pressKey({ ...key, text: undefined, event: "keyUp" }),
+        ]);
+        if (!answers) continue;
+        const dealtWith = struck.then(() => inPage(sid, PAGE_RESTED)).catch(noop).then(() => true);
+        answers = await Promise.race([dealtWith, sleep(250, false)]);
+        if (answers) await sleep(KEY_REST_MS);
+      }
+      typingKeys = false;
+      for (const msg of afterKeys.splice(0)) handle?.(msg);
     };
 
     /**
@@ -1626,16 +1775,18 @@ async function runViewer(
           else browsers.detachViewer(browserId);
         }
         setCastPaused(!visible);
+        if (!visible && msg.hold === true && holdsLease()) browsers.heartbeatControl(browserId, boundLease!, leaseHolder, true);
         return;
       }
       if (msg.type === "heartbeat" && mode === "control" && typeof msg.leaseToken === "string") {
         try {
-          browsers.heartbeatControl(browserId, msg.leaseToken, guest ? { guestId: guest.id } : "admin");
+          browsers.heartbeatControl(browserId, msg.leaseToken, leaseHolder);
           const firstBind = !boundLease;
           boundLease = msg.leaseToken;
           // The client heartbeats on open and every 15s after. Only the first one can have
           // anything to do; dressActiveTab is a no-op once the tab is dressed or has navigated.
           if (firstBind) {
+            byTouch = msg.touch === true;
             void dressActiveTab().catch(noop);
             void takeChoosers(true);
           }
@@ -1667,6 +1818,11 @@ async function runViewer(
         tabTokens -= 1;
         return true;
       };
+      if (typingKeys && PAGE_INPUT.has(msg.type)) {
+        // Where the pointer went meanwhile does not matter: a press says where it is.
+        if (msg.event !== "mouseMoved" && afterKeys.length < 1000) afterKeys.push(msg);
+        return;
+      }
       if (msg.type === "mouse") {
         if (msg.event !== "mouseMoved") lastInputAt = Date.now();
         const input = mouseInput(msg, heldButtons);
@@ -1681,26 +1837,11 @@ async function runViewer(
       }
       if (msg.type === "key") {
         lastInputAt = Date.now();
-        void cdp!
-          .send(
-            "Input.dispatchKeyEvent",
-            {
-              type: msg.event ?? "keyDown",
-              key: msg.key,
-              code: msg.code,
-              text: msg.text,
-              unmodifiedText: msg.text,
-              // Chrome ignores a key with no text unless it carries a virtual key code, which is
-              // why Enter, Tab, Backspace and the arrows used to do nothing in the remote page.
-              windowsVirtualKeyCode: typeof msg.windowsVirtualKeyCode === "number" ? msg.windowsVirtualKeyCode : undefined,
-              nativeVirtualKeyCode: typeof msg.windowsVirtualKeyCode === "number" ? msg.windowsVirtualKeyCode : undefined,
-              location: typeof msg.location === "number" ? msg.location : undefined,
-              isKeypad: msg.isKeypad === true ? true : undefined,
-              modifiers: typeof msg.modifiers === "number" ? msg.modifiers : undefined,
-            },
-            pageSession,
-          )
-          .catch(noop);
+        void pressKey(msg);
+        return;
+      }
+      if (msg.type === "keys") {
+        if (Array.isArray(msg.keys)) void typeKeys(msg.keys.slice(0, KEYS_MAX));
         return;
       }
       if (msg.type === "paste") {
@@ -1841,6 +1982,13 @@ async function runViewer(
             send({ type: "notice", message: e instanceof AppError ? e.message : "The page is no longer asking for that file." });
           }
         })();
+        return;
+      }
+      if (msg.type === "fields") {
+        wantFields = msg.on !== false;
+        // Whoever asks starts with none.
+        lastFields = "";
+        if (wantFields) void probeFields();
         return;
       }
       if (msg.type === "viewport") {

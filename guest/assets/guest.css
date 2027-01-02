@@ -1,5 +1,5 @@
-/* The dashboard's Graphite tokens, copied rather than imported: the guest page loads none of
-   the dashboard's files, only the font they share. */
+/* The dashboard's Graphite tokens, copied rather than imported: of the dashboard's files the
+   guest page loads only the ones made to be shared, which take their colours from here. */
 @font-face {
   font-family: "Geist";
   src: url("/guest/assets/fonts/geist.woff2") format("woff2");
@@ -95,7 +95,6 @@ button {
   cursor: pointer;
   transition: background-color 120ms, opacity 120ms, transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-button:hover:not(:disabled) { background: var(--surface-2); }
 button:active:not(:disabled) { transform: scale(0.97); }
 button:disabled { opacity: 0.45; cursor: default; }
 :focus-visible {
@@ -103,9 +102,15 @@ button:disabled { opacity: 0.45; cursor: default; }
   box-shadow: 0 0 0 2px var(--ring-gap), 0 0 0 4px var(--focus);
 }
 button.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-fg); }
-button.primary:hover:not(:disabled) { background: var(--primary); opacity: 0.9; }
 button.quiet { border-color: transparent; background: none; box-shadow: none; color: var(--muted); }
-button.quiet:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+/* Only where there is a pointer to hover with: a phone keeps the last thing tapped looking hovered. */
+@media (hover: hover) {
+  button:hover:not(:disabled) { background: var(--surface-2); }
+  button.primary:hover:not(:disabled) { background: var(--primary); opacity: 0.9; }
+  button.quiet:hover:not(:disabled), .tools button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+  .tab:hover { background: var(--hover); }
+  .tab .shut:hover:not(:disabled) { background: none; color: var(--text); }
+}
 button svg { width: 16px; height: 16px; flex: none; }
 
 .bar {
@@ -162,7 +167,6 @@ button svg { width: 16px; height: 16px; flex: none; }
   box-shadow: none;
   color: var(--muted);
 }
-.tools button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .tools input {
   flex: 1;
   min-width: 0;
@@ -191,7 +195,6 @@ button svg { width: 16px; height: 16px; flex: none; }
   border-radius: var(--radius-sm);
   color: var(--muted);
 }
-.tab:hover { background: var(--hover); }
 .tab[aria-selected="true"] { background: var(--surface-3); color: var(--text); }
 .tab button { border: 0; background: none; box-shadow: none; }
 .tab .pick {
@@ -206,7 +209,6 @@ button svg { width: 16px; height: 16px; flex: none; }
   text-overflow: ellipsis;
 }
 .tab .shut { min-height: 28px; min-width: 28px; padding: 0; color: var(--muted); }
-.tab .shut:hover:not(:disabled) { background: none; color: var(--text); }
 
 .stagewrap {
   position: relative;
@@ -272,9 +274,35 @@ button > .orb { margin-left: -3px; animation: orb-in 260ms cubic-bezier(0.16, 1,
 .foot:empty { display: none; }
 
 @media (pointer: coarse) {
-  button { min-height: 44px; }
+  button, .tab .pick, .tab .shut { min-height: 44px; }
   .tools button, .tab .shut { min-width: 44px; }
-  .tools input { height: 44px; }
+  /* 16px, or Safari zooms the page in on it and leaves it there. */
+  .tools input { height: 44px; font-size: 16px; }
+}
+
+/* A phone or tablet (guest.js). The page is exactly the part of the screen that shows, which the
+   keyboard changes, and whoever drives gets most of it for the picture. */
+.fingers { position: fixed; inset: 0 0 auto; overflow: hidden; }
+.fingers .tabs.one-tab { display: none; }
+.stagewrap > .notice {
+  position: absolute; inset: 8px 12px auto; z-index: 2;
+  border: 1px solid var(--line-2); border-radius: var(--radius);
+}
+.fingers.driving .bar { flex-wrap: nowrap; min-height: 0; padding: 4px 8px 4px 16px; }
+.fingers.driving .tools { padding: 4px 8px; }
+.fingers.driving .tabs { padding: 4px 8px; }
+.fingers.driving :is(.mark, #leave, .foot), .fingers.typing :is(.bar, .tools, .tabs) { display: none; }
+/* On its side there is no height to spare: one row for both. */
+@media (max-height: 480px) {
+  .fingers.driving {
+    display: grid;
+    grid-template: "tools bar" auto "tabs tabs" auto "stage stage" minmax(0, 1fr) "touch touch" auto / minmax(0, 1fr) auto;
+  }
+  .fingers.driving > .tools { grid-area: tools; }
+  .fingers.driving > .bar { grid-area: bar; max-width: 50vw; }
+  .fingers.driving > .tabs { grid-area: tabs; }
+  .fingers.driving > .stagewrap { grid-area: stage; }
+  .fingers.driving > .touch-bar { grid-area: touch; }
 }
 @media (prefers-reduced-motion: reduce) {
   button { transition: none; }

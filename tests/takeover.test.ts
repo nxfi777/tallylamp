@@ -4,9 +4,10 @@ import { startTestServer, json, type TestCtx } from "./helpers.js";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { downloadDir } from "../src/config.js";
-import { emitFakeEvent, fakeCdpCalls, resetFakeCdp, setFakeTargets } from "../src/fake-chrome.js";
+import { emitFakeEvent, emitFakeFrame, fakeCdpCalls, resetFakeCdp, setFakeInputDelay, setFakePage, setFakeTargets } from "../src/fake-chrome.js";
 import { hub } from "../src/events.js";
 import { safeCursor, safeNavigationUrl, cleanPaste } from "../src/viewer.js";
+import { FIELD_PROBE } from "../src/viewer-fields.js";
 
 let ctx: TestCtx;
 let browserId: string;
@@ -984,6 +985,252 @@ describe("viewer tab strip and 1:1 window", () => {
  * `url("https://attacker/x.png"), pointer`, and assigning that unfiltered would make the
  * operator's browser fetch an attacker-chosen URL on hover.
  */
+describe("a viewer driven from a phone", () => {
+  let own: TestCtx;
+  let id: string;
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const left = () => Date.parse(own.browsers.controlState(id).expiresAt!) - Date.now();
+
+  const open = async (mode: "watch" | "control") => {
+    const t = await json(`${own.url}/api/v1/browsers/${id}/viewer-ticket`, {
+      method: "POST",
+      headers: { Cookie: own.cookie, "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    });
+    const WebSocket = (await import("ws")).default;
+    const ws = new WebSocket(`${own.url.replace("http", "ws")}/api/v1/browsers/${id}/view?ticket=${(t.body as { ticket: string }).ticket}`);
+    const seen: Array<Record<string, unknown>> = [];
+    ws.on("message", (raw, binary) => { if (!binary) seen.push(JSON.parse(String(raw)) as Record<string, unknown>); });
+    await new Promise<void>((resolve, reject) => { ws.on("open", () => resolve()); ws.on("error", reject); });
+    await wait(250);
+    return { ws, seen, say: (msg: object) => ws.send(JSON.stringify(msg)) };
+  };
+  /** Take control, and a socket bound to that turn. */
+  const take = async () => {
+    const lease = own.browsers.acquireControl(id, "human", "admin", { force: true });
+    const sock = await open("control");
+    return { ...sock, bind: async (more = {}) => { sock.say({ type: "heartbeat", leaseToken: lease.leaseToken, ...more }); await wait(100); } };
+  };
+
+  before(async () => {
+    own = await startTestServer();
+    const created = await json(`${own.url}/api/v1/browsers`, {
+      method: "POST",
+      headers: { Cookie: own.cookie, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "by-finger", start: true }),
+    });
+    id = (created.body as { browser: { id: string } }).browser.id;
+  });
+  after(async () => { setFakePage(null); await own.close(); });
+
+  it("gives advice on an empty tab that fits what is in the person's hand", async () => {
+    for (const [more, says, never] of [
+      [{ touch: true }, /Tap a text field and your keyboard opens/, /Esc|Click the page/],
+      [{}, /<kbd>Esc<\/kbd> takes your keyboard back/, /Tap a text field/],
+    ] as const) {
+      setFakeTargets([{ targetId: "blank", type: "page", url: "about:blank", title: "" }]);
+      const { ws, bind } = await take();
+      try {
+        resetFakeCdp();
+        await bind(more);
+        const drawn = fakeCdpCalls.map((c) => String(c.params.expression ?? "")).find((s) => s.includes("tl-tips")) ?? "nothing drawn";
+        assert.match(drawn, says);
+        assert.doesNotMatch(drawn, never);
+      } finally {
+        setFakeTargets(null);
+        ws.close();
+        own.browsers.releaseControl(id);
+        await wait(100);
+      }
+    }
+  });
+
+  it("says where the page's text fields are once asked, only to who holds the browser, and only news", async () => {
+    const field = { x: 10, y: 20, w: 200, h: 40, kind: "email" };
+    setFakePage((source) => (source === FIELD_PROBE ? [field, { ...field, kind: "<script>" }] : null));
+    const watch = await open("watch");
+    const { ws, seen, say, bind } = await take();
+    const told = (from: typeof seen) => from.filter((m) => m.type === "fields").map((m) => m.fields);
+    try {
+      watch.say({ type: "fields", on: true });
+      say({ type: "fields", on: true });
+      await wait(150);
+      assert.deepEqual(told(seen), [], "not before it is bound to the turn");
+      await bind();
+      emitFakeFrame();
+      await wait(500);
+      assert.deepEqual(told(seen), [], "an unbound request is forgotten, not kept for later");
+      say({ type: "fields", on: true });
+      await wait(150);
+      assert.deepEqual(told(seen), [[field]], "without the one that made no sense");
+      emitFakeFrame();
+      await wait(500);
+      assert.equal(told(seen).length, 1, "nothing changed, so there is nothing to say");
+      setFakePage(() => []);
+      emitFakeFrame();
+      await wait(500);
+      assert.deepEqual(told(seen), [[field], []], "the page was drawn again, and its field is gone");
+      say({ type: "fields", on: false });
+      setFakePage(() => [field]);
+      emitFakeFrame();
+      await wait(500);
+      assert.equal(told(seen).length, 2, "not after it was turned off");
+      assert.deepEqual(told(watch.seen), []);
+    } finally {
+      setFakePage(null);
+      ws.close(); watch.ws.close();
+      own.browsers.releaseControl(id);
+    }
+  });
+
+  it("keeps the turn for five minutes when the phone is put aside, and only for whoever has it", async () => {
+    const watch = await open("watch");
+    const { ws, say, bind } = await take();
+    try {
+      say({ type: "visibility", visible: false, hold: true });
+      await wait(100);
+      assert.ok(left() <= 90_000, "not before it is bound to the turn");
+      say({ type: "visibility", visible: true });
+      await bind();
+      watch.say({ type: "visibility", visible: false, hold: true });
+      say({ type: "visibility", visible: false });
+      await wait(100);
+      assert.ok(left() <= 90_000, "a watcher has no turn to keep, and a desktop's hidden tab keeps its heartbeat");
+      say({ type: "visibility", visible: false, hold: true });
+      await wait(100);
+      assert.ok(left() > 290_000 && left() <= 300_000, `five minutes, not ${left()} ms`);
+      // What a phone does next: it drops the connection, and opens another when it is picked up.
+      ws.terminate();
+      await wait(200);
+      assert.ok(left() > 290_000, "the dropped connection changes nothing");
+      const back = await open("control");
+      back.say({ type: "heartbeat", leaseToken: own.browsers.controlState(id).leaseToken });
+      await wait(100);
+      assert.ok(left() <= 90_000, "a heartbeat at a time again from here");
+      back.ws.close(1000);
+      await wait(200);
+      assert.equal(own.browsers.controlState(id).controllerType, "none", "leaving the page still hands it back at once");
+    } finally {
+      ws.close(); watch.ws.close();
+      own.browsers.releaseControl(id);
+    }
+  });
+
+  it("types a code one digit at a time, each once the page has dealt with the last, and clicks after it", async () => {
+    const { ws, say, bind } = await take();
+    const keys = [..."481025"].map((n) => ({ key: n, code: `Digit${n}`, windowsVirtualKeyCode: 48 + Number(n), text: n, modifiers: 0 }));
+    // "timers" is the page being asked to run a timer of ours, so any it set for the last key has run.
+    const sent = () => fakeCdpCalls.flatMap((c) => {
+      if (c.method.startsWith("Input.")) return [c.params.type === "keyDown" ? c.params.text : c.params.type];
+      return c.params.awaitPromise && String(c.params.functionDeclaration).includes("setTimeout") ? ["timers"] : [];
+    });
+    try {
+      await bind();
+      setFakeInputDelay(60);
+      resetFakeCdp();
+      say({ type: "keys", keys });
+      say({ type: "mouse", event: "mouseMoved", x: 1, y: 1 });
+      say({ type: "mouse", event: "mousePressed", x: 5, y: 5, button: "left" });
+      await wait(40);
+      assert.deepEqual(sent(), ["4", "keyUp"], "the rest wait for the page");
+      await wait(700);
+      assert.deepEqual(sent(), [..."481025"].flatMap((n) => [n, "keyUp", "timers"]).concat("mousePressed"));
+
+      // A page with an alert open answers nothing. What is typed is late then, not lost.
+      setFakeInputDelay(5000);
+      resetFakeCdp();
+      say({ type: "keys", keys });
+      await wait(400);
+      assert.equal(sent().filter((s) => s !== "keyUp").join(""), "481025");
+
+      // Somebody else takes over halfway, and the rest is not typed into their turn.
+      setFakeInputDelay(60);
+      resetFakeCdp();
+      say({ type: "keys", keys });
+      await wait(90);
+      own.browsers.acquireControl(id, "human", "another-admin", { force: true });
+      await wait(500);
+      const typed = sent().filter((s) => /^\d$/.test(String(s))).length;
+      assert.ok(typed >= 1 && typed <= 2, `stopped after ${typed} digits`);
+    } finally {
+      setFakeInputDelay(0);
+      ws.close();
+      own.browsers.releaseControl(id);
+    }
+  });
+
+  it("selects everything by name as well as by key, and takes no other command", async () => {
+    const { ws, say, bind } = await take();
+    try {
+      await bind();
+      resetFakeCdp();
+      const key = { type: "key", event: "rawKeyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2 };
+      say({ ...key, command: "selectAll" });
+      say({ ...key, command: "insertText" });
+      say({ ...key, command: ["selectAll"] });
+      await wait(150);
+      const sent = fakeCdpCalls.filter((c) => c.method === "Input.dispatchKeyEvent").map((c) => c.params.commands);
+      assert.deepEqual(sent, [["selectAll"], undefined, undefined]);
+    } finally {
+      ws.close();
+      own.browsers.releaseControl(id);
+    }
+  });
+
+  it("starts a picture at the size the page really has, not the one it was launched with", async () => {
+    setFakePage((source) => (source.includes("innerWidth") && source !== FIELD_PROBE ? [500, 790] : null));
+    resetFakeCdp();
+    const { ws } = await open("watch");
+    try {
+      const cast = fakeCdpCalls.filter((c) => c.method === "Page.startScreencast").pop()!;
+      assert.deepEqual([cast.params.maxWidth, cast.params.maxHeight], [500, 790]);
+    } finally {
+      setFakePage(null);
+      ws.close();
+    }
+  });
+
+  it("sends a watcher every change, and one last picture when Chrome may have dropped some", async () => {
+    resetFakeCdp();
+    const { ws } = await open("watch");
+    const stills = () => fakeCdpCalls.filter((c) => c.method === "Page.captureScreenshot").length;
+    try {
+      await wait(600);
+      assert.equal(fakeCdpCalls.filter((c) => c.method === "Page.startScreencast").pop()!.params.everyNthFrame, 1);
+      resetFakeCdp();
+      emitFakeFrame();
+      await wait(600);
+      assert.equal(stills(), 0, "a change that arrived needs no second picture");
+      for (let i = 0; i < 4; i++) emitFakeFrame();
+      await wait(700);
+      assert.equal(stills(), 1, "after more at once than it answers in time, it looks again");
+    } finally {
+      ws.close();
+    }
+  });
+
+  it("gives the agent its window back when a phone goes, whoever is still watching", async () => {
+    const watch = await open("watch");
+    const { ws, say, bind } = await take();
+    try {
+      await bind();
+      resetFakeCdp();
+      say({ type: "viewport", width: 500, height: 790 });
+      await wait(900);
+      assert.equal(fakeCdpCalls.filter((c) => c.method === "Browser.setContentsSize").pop()?.params.width, 500);
+      resetFakeCdp();
+      // A phone's page that reloads: this socket goes, and the page comes back as a watcher.
+      ws.close(1001);
+      await wait(1500);
+      const bounds = fakeCdpCalls.filter((c) => c.method === "Browser.setWindowBounds").pop();
+      assert.deepEqual(bounds?.params.bounds, { width: 1280, height: 800 });
+    } finally {
+      ws.close(); watch.ws.close();
+      own.browsers.releaseControl(id);
+    }
+  });
+});
+
 describe("remote cursor values are filtered to keywords", () => {
   it("keeps real keywords", () => {
     for (const c of ["pointer", "text", "grab", "not-allowed", "ns-resize", "zoom-in", "default"]) {

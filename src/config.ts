@@ -297,10 +297,14 @@ export const config = {
    */
   get viewerWatchQuality() { return int("TALLYLAMP_VIEWER_WATCH_QUALITY", 60); },
   get viewerControlQuality() { return int("TALLYLAMP_VIEWER_CONTROL_QUALITY", 70); },
-  get viewerWatchEveryNthFrame() { return int("TALLYLAMP_VIEWER_WATCH_EVERY_NTH", 2); },
   /**
-   * everyNthFrame counts compositor updates, so it gives no absolute bound: a busy page
-   * pushed ~100 fps and 6.7 MB/s per viewer. These are a real floor on the interval.
+   * Every one. With every second, a page that changes once sends nothing, and whoever watches
+   * keeps looking at the page as it was: half of all single changes went missing that way.
+   */
+  get viewerWatchEveryNthFrame() { return int("TALLYLAMP_VIEWER_WATCH_EVERY_NTH", 1); },
+  /**
+   * What keeps a busy page in bounds: one pushed ~100 fps and 6.7 MB/s per viewer, and counting
+   * its updates gives no absolute limit. These are a real floor on the interval.
    */
   get viewerWatchMinFrameMs() { return int("TALLYLAMP_VIEWER_WATCH_MIN_FRAME_MS", 100); },
   get viewerControlMinFrameMs() { return int("TALLYLAMP_VIEWER_CONTROL_MIN_FRAME_MS", 66); },

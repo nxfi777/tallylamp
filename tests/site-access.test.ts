@@ -82,7 +82,7 @@ describe("profile site inventory", () => {
       dataNotice: () => null,
       // The page's own sections: rendering them is not what this test is about.
       connectionSection: () => ({ refresh() {} }), pageSection() {}, loansSection() {}, activitySection() {}, filesPanel: () => ({ el: { setAttribute() {}, classList: { add() {} } }, start() {} }), statusPill() {}, agentPill() {}, controllerLabel() {}, starButton() {}, stagePoster: () => null,
-      tabBar: () => ({ select() {}, setCount() {} }), detailTabs: new Map(),
+      tabBar: () => ({ select() {}, setCount() {} }), detailTabs: new Map(), isTouchScreen: () => false,
       ICON_BACK: [], ICON_FORWARD: [], ICON_RELOAD: [], ICON_FULLSCREEN: [], ICON_PLUS: [], ICON_CHEVRON: [], ICON_MORE: [], ICON_LAYERS: [],
       connectViewer: (...args: unknown[]) => { active = args[5] as typeof active; },
       askFor: async (_title: string, shown: typeof fields, _label: string, submit: (values: unknown) => Promise<void>) => {

@@ -137,6 +137,20 @@ export function setFakeHistory(history: typeof FAKE_HISTORY): void {
   FAKE_HISTORY = history;
 }
 
+let FAKE_INPUT_MS = 0;
+
+/** How long the page takes over each key and click. Chrome answers them once the page is done. */
+export function setFakeInputDelay(ms: number): void {
+  FAKE_INPUT_MS = ms;
+}
+
+let FAKE_PAGE: (source: string) => unknown = () => null;
+
+/** What the page answers when one of our own functions is run in it. Null for no answer again. */
+export function setFakePage(answer: typeof FAKE_PAGE | null): void {
+  FAKE_PAGE = answer ?? (() => null);
+}
+
 function attachCdp(ws: WebSocket) {
   cdpSockets.add(ws);
   ws.once("close", () => cdpSockets.delete(ws));
@@ -234,8 +248,24 @@ function attachCdp(ws: WebSocket) {
       ok({});
       return;
     }
+    if (FAKE_INPUT_MS && msg.method.startsWith("Input.")) {
+      setTimeout(() => ok({}), FAKE_INPUT_MS).unref();
+      return;
+    }
     if (msg.method === "Page.screencastFrameAck" || msg.method === "Page.enable" || msg.method === "Runtime.enable" || msg.method === "Page.stopScreencast" || msg.method.startsWith("Input.")) {
       ok({});
+      return;
+    }
+    if (msg.method === "Page.getFrameTree") {
+      ok({ frameTree: { frame: { id: "frame-1" } } });
+      return;
+    }
+    if (msg.method === "Page.createIsolatedWorld") {
+      ok({ executionContextId: 7 });
+      return;
+    }
+    if (msg.method === "Runtime.callFunctionOn") {
+      ok({ result: { value: FAKE_PAGE(String(msg.params?.functionDeclaration ?? "")) } });
       return;
     }
     if (msg.method === "Page.getNavigationHistory" && FAKE_HISTORY) {

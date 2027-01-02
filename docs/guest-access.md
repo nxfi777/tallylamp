@@ -73,6 +73,10 @@ control**. While they hold control, the agent cannot change the browser. When
 they choose **Give control back**, or close the tab, control returns to the
 agent. **Leave** ends the link for good.
 
+It works on a phone. A tap clicks, a drag scrolls, and tapping a text field opens the
+phone's keyboard. Their turn is kept for five minutes while they are in another app,
+long enough to read a code. See [on a phone or tablet](usage.md#on-a-phone-or-tablet).
+
 ## What the guest can and cannot do
 
 The guest can:

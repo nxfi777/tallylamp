@@ -41,6 +41,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const guestDir = path.resolve(here, "../guest");
 const fontsDir = path.resolve(here, "../dashboard/fonts");
 const vendorDir = path.resolve(here, "../dashboard/vendor");
+const sharedDir = path.resolve(here, "../dashboard/shared");
 
 declare global {
   namespace Express {
@@ -188,32 +189,24 @@ export function mountGuest(app: Express, browsers: BrowserManager): void {
     guestHeaders(res);
     res.sendFile(path.join(guestDir, "index.html"));
   });
-  // What the guest page shares with the dashboard: its typeface and its loading orb, never its
-  // code. Both directories are public on the dashboard's side already.
-  app.use(
-    "/guest/assets/fonts",
-    (_req, res, next) => {
-      guestHeaders(res);
-      next();
-    },
-    express.static(fontsDir, { index: false, dotfiles: "deny", redirect: false }),
-  );
-  app.use(
-    "/guest/assets/vendor",
-    (_req, res, next) => {
-      guestHeaders(res);
-      next();
-    },
-    express.static(vendorDir, { index: false, dotfiles: "deny", redirect: false }),
-  );
-  app.use(
-    "/guest/assets",
-    (_req, res, next) => {
-      guestHeaders(res);
-      next();
-    },
-    express.static(path.join(guestDir, "assets"), { index: false, dotfiles: "deny", redirect: false }),
-  );
+  // What the guest page shares with the dashboard: its typeface, its loading orb and finger
+  // control, none of which knows of either page. Never the dashboard's own code. All three
+  // directories are public on the dashboard's side already.
+  for (const [at, dir] of [
+    ["/guest/assets/fonts", fontsDir],
+    ["/guest/assets/vendor", vendorDir],
+    ["/guest/assets/shared", sharedDir],
+    ["/guest/assets", path.join(guestDir, "assets")],
+  ] as const) {
+    app.use(
+      at,
+      (_req, res, next) => {
+        guestHeaders(res);
+        next();
+      },
+      express.static(dir, { index: false, dotfiles: "deny", redirect: false }),
+    );
+  }
 
   const r = express.Router({ caseSensitive: true, strict: true });
   r.use((_req, res, next) => {

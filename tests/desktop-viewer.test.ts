@@ -193,6 +193,10 @@ describe("extensions and full-browser authorization", () => {
       assert.equal(children[2].killed, false, "hiding does not cancel an accepted input");
       assert.equal(commands.length, 3, "hiding preserves the input queue");
       assert.equal(ctx.browsers.controlState(id).leaseToken, lease.leaseToken, "capture visibility does not release the lease");
+      const left = () => Date.parse(ctx.browsers.controlState(id).expiresAt!) - Date.now();
+      assert.ok(left() <= 90_000);
+      send(control, { type: "visibility", visible: false, hold: true });
+      assert.ok(left() > 290_000, "a phone that is put aside keeps its turn for five minutes");
       ctx.browsers.acquireControl(id, "human", "another-admin", { force: true });
       assert.equal(children[2].killed, true, "forced takeover kills in-flight typing");
       const before = commands.length;

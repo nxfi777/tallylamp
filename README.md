@@ -178,7 +178,9 @@ choose **Watch** to see its activity. Choose **Take control** to interact with
 the page, then **Return to agent** when you're finished.
 
 Watching is read-only. You need control to navigate, switch tabs, or type.
-Your agent's MCP connection stays open during the handoff.
+Your agent's MCP connection stays open during the handoff. It works from a phone too,
+with a pointer you move by finger, or by touch. See
+[on a phone or tablet](docs/usage.md#on-a-phone-or-tablet).
 
 ### Let someone else sign in
 

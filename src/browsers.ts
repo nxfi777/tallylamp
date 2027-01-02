@@ -88,6 +88,8 @@ export type BrowserRow = {
 /** Notes for whichever agent next makes a call on the browser. Kept for half an hour. */
 type Notice = { seq: number; at: number; text: string };
 const NOTICE_TTL_MS = 30 * 60_000;
+/** How long somebody's turn is kept while their phone shows another app: time to fetch a code. */
+export const AWAY_HOLD_MS = 5 * 60_000;
 /** Navigations that must fail with net::ERR_ABORTED in a row, across two or more hosts. */
 const ABORTED_STREAK = 3;
 
@@ -190,15 +192,15 @@ export class BrowserManager {
     this.workers = new Workers(this);
     this.files = new Files(this);
     // A control viewer restores the window itself when it is still connected. This covers the
-    // path where it is not: the operator closes the dashboard tab and the 90-second lease
-    // simply lapses, which would otherwise leave the agent on a window the human had resized.
+    // path where it is not: the operator closes the dashboard tab, or the lease simply lapses,
+    // which would otherwise leave the agent on a window the human had resized -- from a phone, one
+    // narrow enough to get a site's mobile page. Whoever still watches does not count: a viewer
+    // only puts back what it resized itself, and a page that reloads comes back as another one.
     hub.on("event", (ev: { type: string; browserId?: string }) => {
       if (ev.type !== "control.released" || !ev.browserId) return;
       const id = ev.browserId;
       setTimeout(() => {
-        if (this.windowContents.has(id) && this.viewerCount(id) === 0) {
-          void this.restoreWindowSize(id);
-        }
+        if (this.windowContents.has(id) && !this.isHumanControlled(id)) void this.restoreWindowSize(id);
       }, 1000).unref?.();
     });
   }
@@ -1540,15 +1542,19 @@ export class BrowserManager {
    * Renew a lease. The token alone used to be enough, so anyone who had seen it -- it is in
    * every publicView -- could keep a lease alive. It now also has to come from the side that
    * holds it: an administrator renews only an administrator's lease, a guest only its own.
+   *
+   * `away` is the last thing a phone says before it is put aside. Nothing on its page runs until
+   * it is picked up again, so what was a heartbeat every few seconds has to last until then.
    */
-  heartbeatControl(id: string, leaseToken: string, by: "admin" | { guestId: string }): ControlState {
+  heartbeatControl(id: string, leaseToken: string, by: "admin" | { guestId: string }, away = false): ControlState {
     const cur = this.controlState(id);
     const holderGuest = guestIdFromController(cur.controllerId);
     const mine = by === "admin" ? cur.controllerType === "human" && !holderGuest : holderGuest === by.guestId;
     if (!leaseToken || cur.leaseToken !== leaseToken || !mine) {
       throw Err.unauthorized("invalid control lease");
     }
-    const expires = new Date(Date.now() + config.humanLeaseTtlMs).toISOString();
+    const ttl = away ? Math.max(AWAY_HOLD_MS, config.humanLeaseTtlMs) : config.humanLeaseTtlMs;
+    const expires = new Date(Date.now() + ttl).toISOString();
     getDb().prepare(`UPDATE control_leases SET expires_at = ? WHERE browser_id = ?`).run(expires, id);
     return this.controlState(id);
   }

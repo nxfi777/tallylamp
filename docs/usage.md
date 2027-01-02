@@ -58,9 +58,30 @@ or make a link for somebody else. To send a file in, drop it anywhere on the
 browser's page. When a page asks for a file while you have control, you choose one
 from your own computer. See [files](files.md).
 
-On mobile, you can view the fleet and browser status, watch, start or stop a
-browser, and return control. The first release does not aim to provide a full
-remote desktop experience on a phone.
+### On a phone or tablet
+
+**Take control** fills the screen with the browser, and the page takes your screen's
+shape. The bar below it sets what a finger does:
+
+| | Pointer | Touch |
+| --- | --- | --- |
+| Tap | Clicks where the pointer is | Clicks what you tapped |
+| Drag | Moves the pointer, like a trackpad | Scrolls |
+| Hold | Right click. Keep dragging to drag something | The same |
+| Two fingers | Scroll. Pinch to zoom | Pinch to zoom |
+
+The dashboard starts with **Pointer** and a guest link with **Touch**. Your device
+remembers the one you choose. **Pointer** also has a **Click** button: hold it and move
+the pointer with another finger to drag.
+
+Tap a text field and your keyboard opens, with digits for a code and @ for an email
+address. Tallylamp cannot see the fields in another site's frame or in Full browser:
+click one there, then press **Keyboard**. While the keyboard is open the bar has
+**Paste**, **Next field**, **Select all** and **Esc**. Paste needs the dashboard to be
+on HTTPS.
+
+Your turn is kept for five minutes while you are in another app, so you can fetch a
+code. The agent waits for that long. Close the tab to hand the browser back at once.
 
 ## Chrome extensions and Full browser
 

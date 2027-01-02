@@ -1,0 +1,110 @@
+/* Finger control of a live picture (touch.js), for the dashboard and the guest page. Both name
+   their colours the same way, so this brings none of its own. Loaded after the page's own file. */
+.touched { position: relative; overflow: hidden; overscroll-behavior: contain; }
+.touched > canvas {
+  position: absolute; inset: 0 auto auto 0; max-width: none;
+  object-fit: fill; transform-origin: 0 0; will-change: transform;
+}
+/* Under the messages over the picture, one of which holds a button to reconnect. */
+.touch-layer {
+  position: absolute; inset: 0; z-index: 0; overflow: hidden;
+  touch-action: none; user-select: none; -webkit-user-select: none;
+  -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+}
+.touch-layer:not(.ready) > * { visibility: hidden; }
+.touch-cursor, .touch-ripple { position: absolute; top: 0; left: 0; width: 0; height: 0; pointer-events: none; }
+.touch-cursor svg {
+  position: absolute; display: none; width: 32px; height: 32px;
+  fill: #fff; stroke: #0a0a0b; stroke-width: 1.3; stroke-linejoin: round; stroke-linecap: round;
+  filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.55));
+}
+.touch-cursor[data-shape="arrow"] > [data-shape="arrow"],
+.touch-cursor[data-shape="hand"] > [data-shape="hand"],
+.touch-cursor[data-shape="text"] > [data-shape="text"] { display: block; }
+.touch-cursor [data-shape="text"] { fill: none; }
+.touch-cursor .halo { stroke: #fff; stroke-width: 4; }
+.touch-cursor .ink { stroke-width: 1.7; }
+/* Holding something: lifted, and about to be dragged. */
+.touch-layer[data-grab] .touch-cursor svg:not([data-shape="text"]) { fill: var(--focus); }
+.touch-layer[data-mode="touch"] .touch-cursor, .touch-layer[data-by="mouse"] .touch-cursor { display: none; }
+.touch-ripple i {
+  position: absolute; width: 48px; height: 48px; translate: -50% -50%; opacity: 0;
+  border: 2px solid var(--focus); border-radius: 50%;
+  background: color-mix(in srgb, var(--focus) 25%, transparent);
+}
+.touch-hint {
+  position: absolute; inset: auto 16px 12px; width: fit-content; margin: 0 auto; padding: 8px 12px;
+  border-radius: 8px; background: #0b0b0d; color: #fafafa;
+  font-size: 13px; line-height: 18px; text-align: center; pointer-events: none;
+}
+.touch-hint[hidden] { display: none; }
+/* 16px, or Safari zooms the whole page in on it. */
+.touch-typer {
+  position: absolute; top: 0; left: 0; width: 1px; height: 1px; min-height: 0; margin: 0; padding: 0;
+  border: 0; opacity: 0; resize: none; overflow: hidden; font-size: 16px; pointer-events: none;
+}
+
+.touch-bar {
+  display: flex; flex-direction: column; gap: 6px; padding: 8px 12px;
+  border-top: 1px solid var(--line); background: var(--bg);
+  touch-action: manipulation; user-select: none; -webkit-user-select: none;
+  -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+}
+.touch-row { display: flex; gap: 8px; }
+.touch-row[hidden] { display: none; }
+.touch-tools { gap: 4px; }
+.touch-bar button { font: inherit; box-shadow: none; cursor: pointer; }
+.touch-click {
+  flex: 1; min-height: 48px; border: 1px solid var(--line-2); border-radius: var(--radius);
+  background: var(--surface-2); color: var(--text); font-size: 14px; font-weight: 500; touch-action: none;
+}
+.touch-click:first-child { flex: 1.6; }
+.touch-click:active, .touch-tool:active { background: var(--surface-3); color: var(--text); }
+.touch-tool {
+  flex: 1; min-width: 0; min-height: 48px; padding: 0 2px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  border: 0; border-radius: var(--radius); background: none; color: var(--muted);
+}
+.touch-tool svg {
+  flex: none; width: 20px; height: 20px; fill: none;
+  stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+.touch-tool span {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11px; line-height: 14px; font-weight: 500;
+}
+.touch-modes { flex: 2.1; display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line-2); border-radius: var(--radius); }
+.touch-modes .touch-tool { min-height: 44px; border-radius: 6px; }
+.touch-tool[aria-pressed="true"] { background: var(--surface-3); color: var(--text); }
+/* A tablet, or a phone on its side: one row, and the picture keeps the height. */
+@media (min-width: 640px) {
+  .touch-bar { flex-direction: row; justify-content: center; gap: 12px; }
+  .touch-row { flex: 1; max-width: 480px; }
+}
+/* A phone on its side with its keyboard up: what is left is hardly taller than one field, so the
+   keys stand beside the picture and not under it. */
+.flat.typing { display: grid; grid-template: "stage keys" minmax(0, 1fr) / minmax(0, 1fr) auto; }
+.flat.typing > :is(.stage, .stagewrap) { grid-area: stage; }
+.flat.typing > .touch-bar {
+  grid-area: keys; flex-direction: row; align-items: center;
+  padding: 0 8px; border: 0 solid var(--line); border-left-width: 1px;
+}
+.flat.typing .touch-row { flex: none; }
+.flat.typing .touch-tool { min-width: 60px; }
+
+.touch-help {
+  box-sizing: border-box; width: 100%; max-width: 560px; max-height: 85vh; max-height: 85dvh;
+  margin: auto auto 0; padding: 20px; overflow-y: auto;
+  border: 1px solid var(--line-2); border-bottom: 0; border-radius: 12px 12px 0 0;
+  background: var(--surface); color: var(--text); font-size: 14px; line-height: 20px;
+}
+.touch-help::backdrop { background: rgba(0, 0, 0, 0.5); }
+.touch-help h2 { margin: 0 0 12px; font-size: 16px; line-height: 24px; font-weight: 600; }
+.touch-help dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; margin: 0 0 16px; }
+.touch-help dt { font-weight: 500; }
+.touch-help dd { margin: 0; color: var(--muted); }
+.touch-help p { margin: 0 0 12px; color: var(--muted); }
+.touch-done {
+  width: 100%; min-height: 48px; margin-top: 4px; border: 0; border-radius: var(--radius);
+  background: var(--primary); color: var(--primary-fg); font: inherit; font-weight: 500; box-shadow: none; cursor: pointer;
+}

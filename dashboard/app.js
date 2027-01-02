@@ -1,5 +1,6 @@
 import { orb } from "./vendor/orbs.js";
 import { droppedFiles, sendFile, sentence, sizeText } from "./upload.js";
+import { createTouch, isTouchScreen, pinToScreen } from "./shared/touch.js";
 
 const app = document.getElementById("app");
 
@@ -8,8 +9,13 @@ const app = document.getElementById("app");
 // being injected into the last browser you controlled — including into the login field.
 let viewer = null;
 let detailMetadataRefresh = null;
+/** While a live view fills the screen, what puts it back in the page. True when a person asked. */
+let filled = null;
+/** Browsers whose full screen was closed by hand this turn, so a repaint does not reopen it. */
+const keptSmall = new Set();
 
 function teardownViewer() {
+  filled?.();
   if (!viewer) return;
   viewer.cancel();
   viewer = null;
@@ -31,6 +37,8 @@ function flash(message, success = false) {
   // next navigation, styled like the errors and pushing the page down; only an error holds the
   // banner now, because an error has to stay until it is read.
   if (success && message) { toast(message); message = ""; }
+  // Nobody can see the banner behind a live view that fills the screen.
+  else if (message && filled) toast(message);
   state.flash = message || "";
   state.flashSuccess = false;
   const el = document.querySelector(".flash");
@@ -955,6 +963,7 @@ const ICON_BACK = '<path d="M14.5 5.5 8 12l6.5 6.5"/>';
 const ICON_FORWARD = '<path d="M9.5 5.5 16 12l-6.5 6.5"/>';
 const ICON_RELOAD = '<path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4.5V9h-4.5"/>';
 const ICON_FULLSCREEN = '<path d="M9 3.5H3.5V9"/><path d="M15 3.5h5.5V9"/><path d="M9 20.5H3.5V15"/><path d="M15 20.5h5.5V15"/>';
+const ICON_SHRINK = '<path d="M3.5 9H9V3.5"/><path d="M20.5 9H15V3.5"/><path d="M3.5 15H9v5.5"/><path d="M20.5 15H15v5.5"/>';
 const ICON_PLUS = '<path d="M12 5.5v13"/><path d="M5.5 12h13"/>';
 const ICON_CLOSE = '<path d="M6.5 6.5l11 11"/><path d="M17.5 6.5l-11 11"/>';
 // Lucide (ISC), the set the Link panel draws from, so the dashboard and the extension read as
@@ -1489,10 +1498,10 @@ async function loginView() {
         // with a real navigation, because /oauth/authorize is server-rendered.
         const next = new URLSearchParams(location.search).get("next");
         if (next && next.startsWith("/oauth/authorize")) location.href = next;
-        // Somebody mid-pairing signed in to approve a code. Sending them to the fleet would
-        // drop it, and the extension would sit waiting on an approval nobody can find.
-        else if (route().name === "pair") void render();
-        else go("/");
+        // Everyone else stays on the page they came for: the browser a notice linked to, or the
+        // code an extension is waiting to have approved. The fleet would drop either.
+        else if (route().name === "login") go("/");
+        else void render();
       } catch (ex) {
         err.textContent = ex.message;
       }
@@ -3409,6 +3418,9 @@ function tabBar(label, items, selected, onSelect) {
   return bar;
 }
 
+/** As long as AWAY_HOLD_MS in src/browsers.ts. */
+const AWAY_NOTE = "Your turn is kept for 5 minutes while you are in another app.";
+
 /** Which tab each browser's page was left on, so an action that repaints the page stays there. */
 const detailTabs = new Map();
 const viewerSurfaces = new Map();
@@ -3428,6 +3440,31 @@ function stagePoster(id) {
   poster.decoding = "sync";
   poster.setAttribute("aria-hidden", "true");
   return poster;
+}
+
+/**
+ * The live view over the whole screen. On a phone or tablet a browser is driven here and not in
+ * the page, which has no room for it and needs the same swipes to scroll. It is not the browser's
+ * own full screen: Safari on an iPhone keeps that for videos, and everywhere else it would take a
+ * second tap. The rest of the page waits behind it, out of reach of the keyboard and VoiceOver.
+ */
+function fillScreen(box, onLeave) {
+  const unpin = pinToScreen(box);
+  const behind = [];
+  for (let node = box; node.parentElement && node !== app; node = node.parentElement) {
+    for (const other of node.parentElement.children) if (other !== node && !other.inert) behind.push(other);
+  }
+  for (const other of behind) other.inert = true;
+  box.classList.add("fill");
+  document.documentElement.classList.add("filled");
+  filled = (byHand = false) => {
+    filled = null;
+    unpin();
+    for (const other of behind) other.inert = false;
+    box.classList.remove("fill", "typing");
+    document.documentElement.classList.remove("filled");
+    onLeave(byHand);
+  };
 }
 
 async function browserView(id, seq, pending) {
@@ -3483,6 +3520,8 @@ async function browserView(id, seq, pending) {
   };
   // Served by /api/v1/status so the copy cannot drift from TALLYLAMP_HUMAN_LEASE_TTL_SEC.
   const leaseSeconds = state.status?.humanLeaseTtlSec ?? 90;
+  // In the page the picture is a preview there, and a tap on it opens it to be used.
+  const fingers = isTouchScreen();
   document.title = `${b.name} · Tallylamp`;
   const stage = h("div", { class: "stage" });
   const sitesPanel = h("div", { id: "profile-sites", "data-browser-id": id }, siteAccessSection(b));
@@ -3514,8 +3553,9 @@ async function browserView(id, seq, pending) {
     // pixels, and page content is top-aligned far more often than it is bottom-aligned.
     h("div", { class: "bar" },
       h("div", { class: "bar-left" },
-        h("span", { class: "mode" }, human ? "You have control" : "Watching · read only"),
-        human
+        h("span", { class: "mode" }, fingers ? (human ? "Tap to use the browser" : "Tap for full screen")
+          : human ? "You have control" : "Watching · read only"),
+        human && fingers ? null : human
           // Escape releases the keyboard back to the dashboard, so the remote page needs its
           // own way to receive one.
           ? h("button", {
@@ -3535,6 +3575,8 @@ async function browserView(id, seq, pending) {
     ),
     status,
     img,
+    ...(fingers ? [h("button", { class: "stage-open", type: "button", onClick: () => openFull(),
+      "aria-label": human ? `Use ${b.name} full screen` : `Watch ${b.name} full screen` })] : []),
   );
   // Only the tab view: Full browser shows Chrome's whole display, which the card never pictured.
   const poster = b.status === "running" && surface === "tab" ? stagePoster(id) : null;
@@ -3556,6 +3598,8 @@ async function browserView(id, seq, pending) {
     spellcheck: "false",
     autocomplete: "off",
     autocapitalize: "off",
+    autocorrect: "off",
+    enterkeyhint: "go",
     "aria-label": "Address",
     placeholder: human ? "Enter an address or a search" : "Take control to navigate",
     readonly: human ? false : true,
@@ -3580,7 +3624,13 @@ async function browserView(id, seq, pending) {
     "aria-label": "New tab",
     disabled: human ? false : true,
   }, icon(ICON_PLUS));
+  const touchBar = fingers ? h("div", {}) : null;
   const stagewrap = h("div", { class: "stagewrap" },
+    fingers ? h("div", { class: "fill-head" },
+      h("button", { class: "btn icon-only", type: "button", title: "Exit full screen", "aria-label": "Exit full screen", onClick: () => filled?.(true) }, icon(ICON_SHRINK)),
+      h("div", { class: "fill-name" }, h("b", {}, b.name), h("span", {}, human ? "You have control" : "Watching")),
+      human ? h("button", { class: "btn ok", type: "button", onClick: () => returnControl(id) }, "Return to agent")
+        : h("button", { class: "btn human", type: "button", onClick: () => takeControl(id) }, "Take control")) : null,
     h("div", { class: "row viewer-surfaces", role: "group", "aria-label": "Browser view" },
       h("button", { class: "btn tiny", "aria-pressed": String(surface === "tab"), onClick: () => switchSurface("tab") }, "Tab"),
       h("button", { class: "btn tiny", "data-full-browser": "", "aria-pressed": String(surface === "desktop"), disabled: !fullHere,
@@ -3591,7 +3641,7 @@ async function browserView(id, seq, pending) {
         title: "Chrome is fitted to the display when this view opens. Use this if a dialog or an extension has moved it since.",
         onClick: () => viewer?.fitBrowser() }, "Refit Chrome window") : null,
     ),
-    h("div", { class: "tabrow" }, tabstrip, newTabBtn),
+    h("div", { class: fingers ? "tabrow one-tab" : "tabrow" }, tabstrip, newTabBtn),
     h("div", { class: "urlrow" }, backBtn, fwdBtn, reloadBtn, urlInput, fsBtn),
     // This view hides the dashboard's own address bar and tab strip because Chrome's are in
     // the picture. Without a line saying so, an operator looks for a field to type in, finds
@@ -3602,14 +3652,25 @@ async function browserView(id, seq, pending) {
           : "Watching only. Chrome's own address bar and tabs are in the picture, and nothing you click or type reaches them until you take control.")
       : null,
     stage,
+    touchBar,
   );
   if (surface === "desktop") {
     tabstrip.parentElement.hidden = true;
     for (const el of [backBtn, fwdBtn, reloadBtn, urlInput]) el.hidden = true;
   }
+  const openFull = () => {
+    keptSmall.delete(id);
+    fillScreen(stagewrap, (byHand) => {
+      if (byHand) keptSmall.add(id);
+      viewer?.setTouch(false);
+    });
+    viewer?.setTouch(fingers);
+  };
   fsBtn.onclick = () => {
     tabs?.select("live"); // F works from any tab, and full screen of a hidden panel is nothing
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (filled) filled(true);
+    else if (fingers || !stagewrap.requestFullscreen) openFull();
+    else if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     else stagewrap.requestFullscreen().catch(() => {});
   };
 
@@ -3664,7 +3725,8 @@ async function browserView(id, seq, pending) {
           // The lease was the fact nobody had: it is 90 seconds by default and this tab is
           // what renews it, so closing the tab hands the keyboard back on a timer the
           // operator had no way to know about.
-          `Your turn lasts ${leaseSeconds} seconds, and this tab keeps renewing it. Closing the tab lets that control turn expire.`,
+          fingers ? `${AWAY_NOTE} Closing the tab hands the browser back.`
+            : `Your turn lasts ${leaseSeconds} seconds, and this tab keeps renewing it. Closing the tab lets that control turn expire.`,
         ]
       : [
           "Watching only. Nothing you click or type reaches this browser.",
@@ -3828,6 +3890,12 @@ async function browserView(id, seq, pending) {
     // Left, or handed back: there is nothing to explain. A connection that dropped needs a word.
     onChooserGone: (dropped) => (dropped ? choosing?.gone() : choosing?.close()),
     onActiveTab: (tab) => { b.url = tab?.url || ""; b.title = tab?.title || ""; },
+    touch: fingers ? {
+      bar: touchBar,
+      label: `Live view of ${b.name}`,
+      tips: human ? [`${AWAY_NOTE} Closing the tab hands the browser back.`] : [],
+      onTyping: (on) => stagewrap.classList.toggle("typing", on),
+    } : null,
     stage,
     panelId,
     onControlLost: () => {
@@ -3843,6 +3911,7 @@ async function browserView(id, seq, pending) {
     fwdBtn,
     reloadBtn,
   });
+  if (fingers && human && tab === "live" && !keptSmall.has(id)) openFull();
 }
 
 /**
@@ -3964,6 +4033,10 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
   // are mapped through this, never through the <img>'s decoded size, which lags a resize by a
   // whole decode and would silently scale every coordinate in the meantime.
   let frameSize = null;
+  const sized = (w, hh) => {
+    frameSize = { w, h: hh };
+    ui?.stage?.style.setProperty("--shape", String(w / hh));
+  };
   let tabs = [];
   let activeTargetId = null;
   let wantTargetId = null;
@@ -3978,8 +4051,12 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
   let unstick = 0;
   let sizeDebounce = 0;
   let sendTimes = [];
-  let sizingOff = mode !== "control" || ui?.surface === "desktop";
+  // Not on a phone either: finger control asks for its own size, and the picture in the page is a
+  // preview of whatever that was.
+  let sizingOff = mode !== "control" || ui?.surface === "desktop" || Boolean(ui?.touch);
   let observer = null;
+  // Fingers in place of the mouse handlers below, while the view fills a phone's screen.
+  let touch = null;
 
   const sendJson = (obj) => ws && ws.readyState === 1 && ws.send(JSON.stringify(obj));
 
@@ -4024,6 +4101,7 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
   let focusedTargetId = null;
   const renderTabs = () => {
     if (!ui?.tabstrip) return;
+    ui.tabstrip.parentElement?.classList.toggle("one-tab", tabs.length < 2);
     const hadFocus = ui.tabstrip.contains(document.activeElement);
     const wasClose = hadFocus && document.activeElement.classList.contains("tab-x");
     if (!tabs.some(t => t.targetId === focusedTargetId)) focusedTargetId = activeTargetId || tabs[0]?.targetId;
@@ -4163,10 +4241,11 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
   // swap per repaint, and a burst that arrives late shows its newest frame rather than
   // replaying every stale one behind it.
   let nextFrame = null;
+  let lastFrame = null;
   let decoding = false;
-  // desynchronized lets the browser skip a compositing hop for a surface that is only ever
-  // fully repainted; alpha:false lets it skip blending a layer that is never transparent.
-  const ctx = img.getContext("2d", { alpha: false, desynchronized: true });
+  // alpha:false lets the browser skip blending a layer that is never transparent. Not
+  // desynchronized: Chrome does not say when such a canvas has lost its picture. See redraw.
+  const ctx = img.getContext("2d", { alpha: false });
 
   const paint = () => {
     if (decoding || !nextFrame) return;
@@ -4184,6 +4263,7 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
           img.height = bitmap.height;
         }
         ctx.drawImage(bitmap, 0, 0);
+        lastFrame = buf;
         dropPoster();
         // Explicit: an ImageBitmap holds decoded pixels, and at 15fps waiting for the collector
         // is megabytes of garbage a second.
@@ -4195,6 +4275,14 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
         decoding = false;
       });
   };
+  // A device short of memory ends the process that keeps the picture, and so does a graphics
+  // driver that resets. The canvas comes back empty, and a page that stands still sends no
+  // other frame, so the last one is drawn again.
+  const redraw = () => {
+    nextFrame ??= lastFrame;
+    paint();
+  };
+  img.addEventListener("contextrestored", redraw);
 
   const showFrame = (buf) => {
     // Latest wins. A burst that arrives late shows its newest frame rather than replaying
@@ -4206,6 +4294,15 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
       setStatus("");
     }
     if (!decoding) requestAnimationFrame(paint);
+  };
+
+  const setTouch = (on) => {
+    touch?.destroy();
+    touch = on && ui?.touch ? createTouch({
+      ...ui.touch, stage: ui.stage, canvas: img, frame: frameSize, driving: mode === "control", desktop: ui.surface === "desktop",
+      send: sendJson, keyMessage, notify, ready: () => live,
+    }) : null;
+    touch?.connected();
   };
 
   const schedule = () => {
@@ -4241,7 +4338,8 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
     // The desktop is streamed no wider than this stage can show, in device pixels: a retina
     // stage gets the display's full width and sharp text, a small one does not pay for pixels
     // it would throw away. Read once per connection; reconnecting picks up a resized stage.
-    const stagePx = ui?.stage ? Math.ceil(ui.stage.getBoundingClientRect().width * (window.devicePixelRatio || 1)) : 0;
+    // A phone zooms in on it, so it always gets the whole of it.
+    const stagePx = ui?.stage && !ui.touch ? Math.ceil(ui.stage.getBoundingClientRect().width * (window.devicePixelRatio || 1)) : 0;
     const surfaceQuery = ui?.surface === "desktop" ? `desktop${stagePx ? `&width=${stagePx}` : ""}` : "tab";
     ws = new WebSocket(`${proto}://${location.host}/api/v1/browsers/${id}/view?ticket=${encodeURIComponent(ticket)}&surface=${surfaceQuery}`);
 
@@ -4260,14 +4358,15 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
       } catch {
         return; // a frame we cannot read is not worth tearing the viewer down for
       }
+      touch?.message(msg);
       if (msg.type === "frameMeta") {
         // The encoded frame can be smaller than the remote viewport, so this is the size clicks
         // are mapped through. It arrives only when it changes.
-        frameSize = { w: msg.width, h: msg.height };
+        sized(msg.width, msg.height);
         return;
       }
       if (msg.type === "hello") {
-        if (msg.content && msg.content.width) frameSize = { w: msg.content.width, h: msg.content.height };
+        if (msg.content && msg.content.width) sized(msg.content.width, msg.content.height);
         // Opened in a background tab: nobody is watching yet, so do not hold the browser up.
         if (document.visibilityState !== "visible") sendJson({ type: "visibility", visible: false });
         return;
@@ -4326,10 +4425,11 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
       // socket to the lease and nothing else is accepted until it lands; the server rebuilds
       // its target and screencast size from scratch on every socket, so both have to be
       // restated or a reconnect silently reverts them.
-      sendJson({ type: "heartbeat", leaseToken });
+      sendJson({ type: "heartbeat", leaseToken, touch: Boolean(touch) });
       sentSize = null;
       sendTimes = [];
       measure(true);
+      touch?.connected();
       if (wantTargetId) sendJson({ type: "selectTab", targetId: wantTargetId });
     });
 
@@ -4491,14 +4591,17 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
   const onVisible = () => {
     if (stopped) return;
     const visible = document.visibilityState === "visible";
-    sendJson({ type: "visibility", visible });
+    // A phone leaves the page for the app with the code in it, so its turn is kept a while.
+    sendJson({ type: "visibility", visible, ...(!visible && ui?.touch ? { hold: true } : {}) });
     if (!visible || mode !== "control") return;
     if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "heartbeat", leaseToken }));
   };
   document.addEventListener("visibilitychange", onVisible);
 
   viewer = {
+    setTouch,
     cancel(keepControl = false) {
+      setTouch(false);
       stopped = true;
       ui?.onChooserGone?.(false);
       document.removeEventListener("visibilitychange", onVisible);
@@ -4509,6 +4612,7 @@ async function connectViewer(id, mode, img, leaseToken, status, ui) {
       nextFrame = null;
       clearInterval(beat);
       if (observer) observer.disconnect();
+      img.removeEventListener("contextrestored", redraw);
       img.removeEventListener("keydown", onKeyDown);
       img.removeEventListener("keyup", onKeyUp);
       img.removeEventListener("paste", onPaste);
@@ -4648,7 +4752,7 @@ async function agentsView() {
           h("th", { scope: "col", class: "num" }, "Browsers"),
           h("th", { scope: "col" }, "Last seen"),
           // An unlabelled column reads as nothing at all in a screen reader's table summary.
-          h("th", { scope: "col" }, h("span", { class: "visually-hidden" }, "Actions")))),
+          h("th", { scope: "col", class: "r" }, h("span", { class: "visually-hidden" }, "Actions")))),
         h("tbody", {}, ...list.map(row))));
 
   const loaded = Boolean(state.data.agents.loadedAt);
@@ -4915,7 +5019,7 @@ async function workersView() {
               h("th", { scope: "col" }, "Status"),
               h("th", { scope: "col" }, "Processes"),
               h("th", { scope: "col", class: "num" }, "Browsers"),
-              h("th", { scope: "col" }, h("span", { class: "visually-hidden" }, "Actions")))),
+              h("th", { scope: "col", class: "r" }, h("span", { class: "visually-hidden" }, "Actions")))),
             h("tbody", {}, ...workers.map(row))))
       : !loaded ? null
         : emptyState("This instance runs every browser itself", [
@@ -6179,6 +6283,8 @@ async function takeControl(id) {
         body: "Another person is controlling this browser right now. Taking it cuts them off part-way through whatever they are doing." }))
     ) return;
     await api(`/api/v1/browsers/${id}/control`, { method: "POST", body: { force: true } });
+    keptSmall.delete(id);
+    detailTabs.delete(id);
     // Always go to the viewer. The lease is short and only the detail page's socket heartbeat
     // renews it, so "take control" from the grid used to hand back a browser after 90 seconds
     // without the operator touching anything or being told.
@@ -6564,7 +6670,16 @@ async function render() {
     h("button", { class: "btn primary", onClick: () => void render() }, "Retry")]);
 }
 
-window.addEventListener("popstate", (e) => navigate({ restore: true, uaTransition: e.hasUAVisualTransition }));
+window.addEventListener("popstate", (e) => {
+  // Back leaves full screen before it leaves the page, and so keeps the turn. On a phone it is a
+  // swipe from the edge, and the pointer is moved by swiping too.
+  if (filled) {
+    history.pushState({}, "", shownPath);
+    filled(true);
+    return;
+  }
+  navigate({ restore: true, uaTransition: e.hasUAVisualTransition });
+});
 void render();
 
 // /api/v1/events is admin-guarded. This used to run at module load, which on a cold visit is

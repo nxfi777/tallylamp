@@ -357,6 +357,7 @@ export function runDesktopViewer(ws: WebSocket, browsers: BrowserManager, id: st
         if (visible) { browsers.attachViewer(id); startCapture(); }
         else { browsers.detachViewer(id); stopCapture(); }
       }
+      if (!visible && msg.hold === true && validLease()) browsers.heartbeatControl(id, boundLease!, "admin", true);
       return;
     }
     if (mode !== "control") return;

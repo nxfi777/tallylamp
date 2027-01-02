@@ -544,6 +544,8 @@ input::placeholder { color: var(--muted); }
 .login {
   min-height: 100%; display: grid; place-items: center;
 }
+/* A phone's keyboard takes the lower half, and the button belongs above it. */
+@media (pointer: coarse) and (max-width: 640px) { .login { align-items: start; padding-top: min(10vh, 72px); } }
 .login-box {
   width: min(420px, 92vw);
   background: var(--surface);
@@ -656,6 +658,46 @@ input::placeholder { color: var(--muted); }
 .stagewrap:fullscreen .tabstrip { border-radius: 0; }
 .stagewrap:fullscreen .stage { flex: 1; min-height: 0; height: auto; border-radius: 0; max-height: none; }
 .stagewrap:fullscreen > :not(.stage) { flex-shrink: 0; }
+/* The live view over a phone's or tablet's whole screen (fillScreen in app.js), which is where a
+   finger drives it. Above the page and its menus, below dialogs and toasts. Its height follows
+   the part of the screen the keyboard leaves, and the wide shadow hides the page behind while the
+   keyboard is still sliding. */
+.fill-head { display: none; }
+.stagewrap.fill {
+  position: fixed; inset: 0 0 auto; height: 100vh; height: 100dvh; z-index: 45;
+  display: grid; grid-template: "head" auto "address" auto "tabs" auto "stage" minmax(0, 1fr) "bar" auto / minmax(0, 1fr);
+  background: var(--bg); box-shadow: 0 0 0 100vmax var(--bg);
+}
+.filled { overflow: hidden; }
+.fill > .fill-head { grid-area: head; display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 8px 4px 4px; }
+.fill-head .icon-only { border-color: transparent; background: none; box-shadow: none; }
+.fill-name { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 12px; line-height: 16px; color: var(--muted); }
+.fill-name b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 18px; font-weight: 600; color: var(--text); }
+.fill > .urlrow { grid-area: address; border-width: 1px 0; padding: 4px; }
+.fill > .tabrow { grid-area: tabs; border-width: 0 0 1px; border-radius: 0; }
+/* Named in full, to outrank the height .detail.desktop gives it. */
+.stagewrap.fill > .stage { grid-area: stage; height: auto; border: 0; border-radius: 0; outline: none; }
+.fill > .touch-bar { grid-area: bar; }
+/* One tab needs no strip, the way out is in the header, and the rest belongs to the page. */
+.fill > :is(.viewer-surfaces, .desktop-hint), .fill > .tabrow.one-tab,
+.fill .urlrow > :last-child, .desktop .fill > .urlrow,
+.fill .stage > :is(.bar, .watchmark, .stage-open, .poster) { display: none; }
+.fill:has(> .stage.watching) > :is(.urlrow, .tabrow), .fill.typing > :is(.fill-head, .urlrow, .tabrow) { display: none; }
+@media (max-height: 480px) {
+  .stagewrap.fill { grid-template: "head address" auto "tabs tabs" auto "stage stage" minmax(0, 1fr) "bar bar" auto / auto minmax(0, 1fr); }
+  .fill:not(:has(> .stage.watching)) .fill-name { display: none; }
+  .fill > .urlrow { border-top: 0; }
+}
+/* In the page a phone shows a preview, in the picture's own shape. The whole of it opens the view
+   above, which is where the tabs and the buttons are. */
+@media (pointer: coarse) {
+  /* The width is named, or Safari narrows the box to keep its shape under the height limit. */
+  .stagewrap:not(.fill) > .stage { width: 100%; height: auto; aspect-ratio: var(--shape, 1.6); max-height: 56vh; }
+  .stagewrap:not(.fill) > .tabrow.one-tab, .stagewrap:not(.fill) .navbtn:not(:last-child) { display: none; }
+  .stagewrap:not(.fill) > .tabrow:is(.one-tab, [hidden]) + .urlrow { border-radius: 10px 10px 0 0; }
+}
+.stage-open { position: absolute; inset: 0; z-index: 0; padding: 0; border: 0; background: none; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.stage-open:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); border-radius: 0; }
 /* contain, never cover: cropping a browser you are about to click in would hide the button
    you came for. */
 /* The frame only: children of the stage, so the connecting orb inside its status is left alone. */
@@ -895,6 +937,10 @@ pre { background: var(--surface-2); padding: 12px; border-radius: 8px; overflow:
   .switch[aria-checked="true"]::after { transform: translateX(20px); }
 }
 @media (max-width: 900px) {
+  /* The picture first, and what the banner has to say after it. */
+  #dpanel-live:not([hidden]) { display: flex; flex-direction: column; }
+  #dpanel-live > .detail { display: contents; }
+  #dpanel-live .stagewrap { order: -1; margin-bottom: 16px; }
   .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   /* Wrap rather than scroll sideways. As a scroller this nav overflowed (527px of items in
      485px) and pushed Log out off the edge. */
@@ -1057,9 +1103,6 @@ body.busy::before {
   .card .star-btn[aria-pressed="false"] { opacity: 0; }
   .card:hover .star-btn, .card:focus-within .star-btn { opacity: 1; }
 }
-@media (pointer: coarse) {
-  .star-btn { width: 40px; height: 40px; margin: -10px -10px -10px 0; }
-}
 /* On the browser's page it follows the name, and is always shown: it is the page's only star. */
 .star-btn.in-title { width: 32px; height: 32px; margin: 0 -4px; }
 .star-btn.in-title .icon { width: 18px; height: 18px; }
@@ -1136,6 +1179,8 @@ body.busy::before {
 
 /* Bottom right, above everything but a dialog's scrim, and out of the way of the page. */
 .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 90; width: min(380px, calc(100vw - 32px)); pointer-events: none; }
+/* A finger's buttons are at the bottom of a live view that fills the screen. */
+.filled .toasts { inset: 64px 16px auto auto; }
 .toasts-live { display: flex; flex-direction: column; gap: 8px; }
 .toast {
   position: relative; overflow: hidden; pointer-events: auto;
@@ -1468,7 +1513,6 @@ a.btn { color: inherit; }
 @media (pointer: coarse) {
   .dtabs [role="tab"], .seg button { min-height: 44px; }
   .btn.icon-only { width: 44px; }
-  .btn.icon-only.xs { width: 32px; height: 32px; min-height: 32px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dname.renamed, .pill.live .pill-dot, .rcard[aria-checked="true"] .rdot::after { animation: none; }
@@ -1622,7 +1666,8 @@ a.btn { color: inherit; }
 .theme-prev.system b { background: linear-gradient(90deg, #ffffff 0 23.08%, #18181b 0); box-shadow: 0 0 0 1px #8e8e96; }
 .radio-row { cursor: pointer; padding-top: 12px; padding-bottom: 12px; }
 .radio-row input { width: 16px; height: 16px; margin: 0; accent-color: var(--text); }
-.radio-row .setting-name { flex: 1; }
+/* Its own width at least, or a sentence beside it broke "Off" over two lines on a phone. */
+.radio-row .setting-name { flex: 1 0 auto; }
 .status-row { align-items: flex-start; }
 .status-row .setting-name { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .status-ic { flex: none; display: grid; place-items: center; width: 20px; height: 20px; margin-top: 0; color: var(--ok-text); }
@@ -1649,7 +1694,6 @@ a.btn { color: inherit; }
 }
 @media (pointer: coarse) {
   .subnav-item { min-height: 44px; }
-  .ocard-foot .btn.sm { min-height: 40px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .pill-dot.live, .spinner, .waiting-ic { animation: none; }
@@ -1784,3 +1828,24 @@ a.btn { color: inherit; }
 }
 .android-agent-row:last-child { border-bottom: 0; }
 .ocard-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+/* A fingertip needs 44px. These are small on purpose for a mouse, and say so more exactly than the
+   touch rules above, so theirs come last. Negative margins keep the lines they sit in as they were. */
+@media (pointer: coarse) {
+  .btn.sm { min-height: 44px; }
+  .toast .btn.sm { margin-block: -12px; }
+  .btn.icon-only.xs { width: 44px; height: 44px; min-height: 44px; }
+  .dmeta .btn.icon-only.xs, .kv .btn.icon-only.xs { margin: -12px; }
+  .star-btn { width: 44px; height: 44px; margin: -12px -12px -12px 0; }
+  .star-btn.in-title { width: 44px; height: 44px; margin: -6px -10px; }
+  .dname { min-height: 44px; margin-block: -6px; }
+  .crumbs a { padding: 12px 8px; margin: -12px -8px; }
+}
+/* A wide table slides sideways on a phone, under the menu of each row, which stays in reach. */
+@media (max-width: 900px) {
+  .table.rows :is(td.r, th.r) {
+    position: sticky; right: 0; background: var(--surface); box-shadow: inset 1px 0 0 var(--line);
+  }
+  .table.rows th.r { background: var(--surface-2); }
+  .table .click-row:hover > td.r { background: linear-gradient(var(--hover), var(--hover)), var(--surface); }
+}

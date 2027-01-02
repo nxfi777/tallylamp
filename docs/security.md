@@ -188,6 +188,11 @@ administrator renews only an administrator's lease, and a guest only its own. Th
 token alone, which appears in every browser view, is not enough. Browser credentials and
 control access carry the authority of the accounts signed into that Chrome.
 
+A lease ends 90 seconds after the last heartbeat. A phone stops running a page once
+another app is in front, so as it is put aside the page asks, once, for five minutes
+instead. Only the socket bound to the lease can ask, and a guest's turn still ends
+after the longest time a guest may hold one. Closing the tab ends the lease at once.
+
 ## What a tab control viewer can do
 
 The address bar accepts `http` and `https` only. These requests pass through the
@@ -195,6 +200,13 @@ egress proxy. Schemes such as `file:`, `javascript:`, `chrome:`, and `devtools:`
 can reach local files, run code in the current origin, or access browser internals.
 They are refused with an explanation. A person already controlling the browser
 can still follow links within a page.
+
+On a touch screen, whoever holds the lease is also told where the page's text fields
+are, so that a tap can open the keyboard. That is each field's position, the kind of
+keyboard it wants and whether it is for a password, never what is in it. It is read in a
+JavaScript world of its own, which the page's scripts cannot see. A phone's keyboard
+suggests no words for a password and learns none from it, and the phone does not offer
+to save it as Tallylamp's.
 
 Cmd/Ctrl+V reads text from the operator's clipboard and inserts it into the remote
 page with `Input.insertText`. It does not read the remote clipboard back. Text is

@@ -1,7 +1,8 @@
-// The guest page. It talks to /guest/api/v1 and to one viewer socket, and to nothing else:
-// no dashboard code, no admin API. The link token arrives in the URL fragment, is sent once to
+// The guest page. It talks to /guest/api/v1 and to one viewer socket, and to nothing else: no
+// admin API, and of the dashboard's files only the ones made to be shared. The link token arrives in the URL fragment, is sent once to
 // be exchanged for an HttpOnly cookie, and is dropped from the address bar before anything else.
 
+import { createTouch, isTouchScreen, pinToScreen } from "./shared/touch.js";
 import { orb } from "./vendor/orbs.js";
 
 const API = "/guest/api/v1";
@@ -12,8 +13,10 @@ const el = {
   tools: $("tools"), back: $("back"), fwd: $("fwd"), reload: $("reload"), url: $("url"),
   newtab: $("newtab"), tabs: $("tabs"), stage: $("stage"), overlay: $("overlay"),
   overlayText: $("overlay-text"), overlayOrb: $("overlay-orb"), notice: $("notice"), foot: $("foot"),
-  welcome: $("welcome"), open: $("open"),
+  welcome: $("welcome"), open: $("open"), touchbar: $("touchbar"),
 };
+/** On a phone or tablet the picture is driven by finger, and the page fits what the keyboard leaves. */
+const fingers = isTouchScreen();
 
 const ENDED = "This access has ended. Ask the person who shared this browser for a new link.";
 
@@ -86,7 +89,7 @@ function render(next) {
   el.name.textContent = view.name;
   document.title = `${view.name} - shared browser`;
   const says = {
-    you: "You are in control. Click the page, then type.",
+    you: fingers ? "You are in control" : "You are in control. Click the page, then type.",
     agent: "The agent is using this browser.",
     nobody: "Nobody is using this browser right now.",
     operator: "The owner is in control.",
@@ -102,6 +105,7 @@ function render(next) {
   el.leave.hidden = false;
 
   const controlling = holder === "you" && viewer && viewer.mode === "control";
+  document.body.classList.toggle("driving", controlling);
   const nav = view.access.navigation;
   el.tools.hidden = !controlling;
   el.url.hidden = nav === "none";
@@ -202,11 +206,19 @@ function openViewer(mode, leaseToken) {
   let beat;
   let frame = null;
   let nextFrame = null;
+  let lastFrame = null;
   let decoding = false;
   let tabs = [];
   let activeTargetId = null;
 
   const sendJson = (msg) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
+  const touch = fingers ? createTouch({
+    stage: canvas.parentElement, canvas, bar: el.touchbar, driving: mode === "control", mode: "touch",
+    send: sendJson, keyMessage, notify, label: "The shared browser",
+    ready: () => el.overlay.hidden,
+    tips: ["Your turn is kept for 5 minutes while you are in another app."],
+    onTyping: (on) => document.body.classList.toggle("typing", on),
+  }) : null;
 
   const paint = () => {
     if (decoding || !nextFrame || stopped) return;
@@ -222,6 +234,7 @@ function openViewer(mode, leaseToken) {
           canvas.height = bitmap.height;
         }
         ctx.drawImage(bitmap, 0, 0);
+        lastFrame = buf;
         bitmap.close();
         overlay("");
         canvas.classList.remove("stale");
@@ -229,8 +242,16 @@ function openViewer(mode, leaseToken) {
       })
       .catch(() => { decoding = false; });
   };
+  // A device short of memory ends the process that keeps the picture, and the canvas comes back
+  // empty. A page that stands still sends no other frame, so the last one is drawn again.
+  const redraw = () => {
+    nextFrame ??= lastFrame;
+    paint();
+  };
+  canvas.addEventListener("contextrestored", redraw);
 
   const renderTabs = () => {
+    el.tabs.classList.toggle("one-tab", tabs.length < 2);
     el.tabs.replaceChildren();
     for (const t of tabs) {
       const wrap = document.createElement("div");
@@ -292,6 +313,7 @@ function openViewer(mode, leaseToken) {
       }
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
+      touch?.message(msg);
       if (msg.type === "frameMeta") { frame = { w: msg.width, h: msg.height }; return; }
       if (msg.type === "hello") {
         attempt = 0;
@@ -318,6 +340,7 @@ function openViewer(mode, leaseToken) {
     });
     ws.addEventListener("open", () => {
       if (mode === "control") sendJson({ type: "heartbeat", leaseToken });
+      touch?.connected();
     });
     ws.addEventListener("close", (ev) => {
       clearInterval(beat);
@@ -343,7 +366,10 @@ function openViewer(mode, leaseToken) {
   };
 
   const onVisible = () => {
-    if (mode === "control" && document.visibilityState === "visible") sendJson({ type: "heartbeat", leaseToken });
+    const visible = document.visibilityState === "visible";
+    // A phone leaves the page for the app with the code in it, so its turn is kept a while.
+    if (fingers) sendJson({ type: "visibility", visible, hold: !visible });
+    if (mode === "control" && visible) sendJson({ type: "heartbeat", leaseToken });
   };
   document.addEventListener("visibilitychange", onVisible);
 
@@ -391,12 +417,13 @@ function openViewer(mode, leaseToken) {
     },
   };
   if (mode === "control") {
-    for (const [name, fn] of Object.entries(handlers)) canvas.addEventListener(name, fn, name === "wheel" ? { passive: false } : undefined);
+    if (!touch) for (const [name, fn] of Object.entries(handlers)) canvas.addEventListener(name, fn, name === "wheel" ? { passive: false } : undefined);
     canvas.classList.add("control");
     el.back.onclick = () => sendJson({ type: "historyGo", delta: -1 });
     el.fwd.onclick = () => sendJson({ type: "historyGo", delta: 1 });
     el.reload.onclick = () => sendJson({ type: "reload" });
     el.newtab.onclick = () => sendJson({ type: "newTab" });
+    el.url.onfocus = () => el.url.select();
     el.url.onkeydown = (e) => {
       e.stopPropagation();
       if (e.key !== "Enter") return;
@@ -412,11 +439,13 @@ function openViewer(mode, leaseToken) {
   return {
     mode,
     stop() {
+      touch?.destroy();
       stopped = true;
       clearTimeout(retry);
       clearInterval(beat);
       document.removeEventListener("visibilitychange", onVisible);
       for (const [name, fn] of Object.entries(handlers)) canvas.removeEventListener(name, fn);
+      canvas.removeEventListener("contextrestored", redraw);
       canvas.classList.remove("control");
       canvas.style.cursor = "";
       // 1000 tells the server this was on purpose. For a control socket that also hands the
@@ -434,7 +463,7 @@ function connect(mode) {
   viewer = openViewer(mode, lease);
   el.stage.hidden = false;
   render(view);
-  if (mode === "control") el.stage.focus();
+  if (mode === "control" && !fingers) el.stage.focus();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -482,6 +511,13 @@ el.leave.onclick = () => act(async () => {
 // Start
 
 async function start(browser) {
+  if (fingers) {
+    document.body.classList.add("fingers");
+    el.url.placeholder = "Type an address";
+    // Over the picture, which would otherwise change size for it and change back.
+    el.stage.parentElement.append(el.notice);
+    pinToScreen(document.body);
+  }
   el.welcome.hidden = true;
   el.stage.hidden = false;
   render(browser);
@@ -542,4 +578,6 @@ async function boot() {
   };
 }
 
+// A new link opened in the same tab only changes the fragment, which loads nothing by itself.
+window.addEventListener("hashchange", () => { if (location.hash.length > 1) location.reload(); });
 void boot();

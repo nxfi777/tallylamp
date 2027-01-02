@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type WebSocketType from "ws";
 import { startTestServer, json, type TestCtx } from "./helpers.js";
 import { resetRateLimits } from "../src/rate-limit.js";
-import { emitFakeEvent, fakeCdpCalls, resetFakeCdp, setFakeHistory, setFakeTargets } from "../src/fake-chrome.js";
+import { emitFakeEvent, fakeCdpCalls, resetFakeCdp, setFakeHistory, setFakePage, setFakeTargets } from "../src/fake-chrome.js";
 import { listAudit } from "../src/audit.js";
 import { cleanHosts, hostAllowed } from "../src/guests.js";
 
@@ -263,6 +263,13 @@ describe("guest links", () => {
       assert.equal(orbs.status, 200);
       assert.match(orbs.headers.get("content-security-policy") ?? "", /default-src 'none'/);
       assert.equal((await fetch(`${ctx.url}/guest/assets/vendor/app.js`)).status, 404, "only the vendor folder is shared");
+      // And so is finger control, which knows of neither page and calls no route of either.
+      for (const name of ["touch.css", "touch.js"]) {
+        const shared = await fetch(`${ctx.url}/guest/assets/shared/${name}`);
+        assert.equal(shared.status, 200, name);
+        assert.match(shared.headers.get("content-security-policy") ?? "", /default-src 'none'/);
+        assert.ok(!(await shared.text()).includes("/api/"), name);
+      }
       assert.ok(!(await js.text()).includes("/api/v1/browsers/${id}/viewer-ticket"), "the page must not call admin routes");
     });
   });
@@ -613,6 +620,42 @@ describe("guest links", () => {
       assert.equal(forced.status, 200);
       assert.equal(await within(sock.closed, 3000, -1), 4003);
       assert.ok(audits("control.forced").length > 0);
+    });
+
+    it("serves a guest's phone: where the text fields are, and a turn that outlasts a look at another app", async () => {
+      const field = { x: 10, y: 20, w: 200, h: 40, kind: "numeric" };
+      // A link of its own: this one runs into the longest a turn may last.
+      const phone = await makeGuest(A, { label: "By finger", modes: ["watch", "control"] });
+      const jar = await signIn(phone.token);
+      const r = await guest(jar, "/control", "POST", {});
+      const lease = (r.body as { browser: { control: { leaseToken: string } } }).browser.control.leaseToken;
+      const t = await guestTicket(jar, "control");
+      const sock = await tryOpen(viewUrl(A, t.ticket), ctx.url);
+      const left = () => Date.parse(ctx.browsers.controlState(A).expiresAt!) - Date.now();
+      try {
+        setFakePage(() => [field]);
+        sock.ws!.send(JSON.stringify({ type: "heartbeat", leaseToken: lease }));
+        await sleep(200);
+        sock.ws!.send(JSON.stringify({ type: "fields", on: true }));
+        await sleep(200);
+        assert.deepEqual(sock.seen.filter((m) => m.type === "fields").map((m) => m.fields), [[field]]);
+        resetFakeCdp();
+        sock.ws!.send(JSON.stringify({ type: "keys", keys: [..."42"].map((n) => ({ key: n, text: n })) }));
+        await sleep(200);
+        assert.deepEqual(fakeCdpCalls.filter((c) => c.params.type === "keyDown").map((c) => c.params.text), ["4", "2"]);
+        assert.ok(left() <= 90_000);
+        sock.ws!.send(JSON.stringify({ type: "visibility", visible: false, hold: true }));
+        await sleep(100);
+        assert.ok(left() > 290_000, `five minutes, not ${left()} ms`);
+        process.env.TALLYLAMP_GUEST_MAX_LEASE_SEC = "1";
+        await sleep(1000);
+        assert.equal(ctx.browsers.controlState(A).controllerType, "none", "never past the longest a turn may last");
+      } finally {
+        delete process.env.TALLYLAMP_GUEST_MAX_LEASE_SEC;
+        setFakePage(null);
+        sock.ws!.close();
+        await sleep(100);
+      }
     });
 
     it("never asks a guest for a file, so a link cannot reach the browser's files", async () => {
