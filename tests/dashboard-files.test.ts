@@ -113,6 +113,8 @@ test("a row says where a file came from and what state it is in, and offers only
   const going = row(landed("Unconfirmed 48213", { partial: "downloading", size: 5_000_000 }));
   assert.match(going.textContent, /^Download in progress5\.0 MB so far$/);
   assert.deepEqual([...buttons(going), going.querySelector("a")], [null]);
+  assert.match(row(landed("Unconfirmed a1B2c3", { partial: "downloading" })).textContent, /^Download in progress/);
+  assert.match(row(landed("Unconfirmed a1B2c3", { partial: "unfinished" })).textContent, /^Unfinished download/);
   const stopped = row(landed("archive.zip", { partial: "unfinished" }));
   assert.match(stopped.textContent, /It stopped before the end/);
   assert.deepEqual(buttons(stopped), ["Delete archive.zip"]);

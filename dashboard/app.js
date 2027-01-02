@@ -2799,12 +2799,12 @@ function filesPanel(b, { human, onCount, show }) {
 function fileRow(b, f) {
   const at = `/api/v1/browsers/${b.id}/files/${encodeURIComponent(f.id)}`;
   const when = h("span", { title: new Date(f.at).toLocaleString() });
-  // Chrome gives a download a number until it knows its name.
-  const nameless = f.partial && /^Unconfirmed \d+$/.test(f.name);
+  // What a download is called until Chrome gives it its name (folder.ts).
+  const nameless = f.partial && /^Unconfirmed \w+$/.test(f.name);
   const name = !nameless ? f.name : f.partial === "downloading" ? "Download in progress" : "Unfinished download";
   const size = sizeText(f.size);
   const facts = f.partial === "downloading" ? [`${size} so far`]
-    : f.partial ? [`${size}. It stopped before the end, or Chrome is asking whether to keep it. Full browser shows the question.`]
+    : f.partial ? [`${size}. It stopped before the end, or Chrome is asking what to do with it. Full browser shows the question.`]
     : [size,
         f.delivery ? { waiting: "Waiting to be saved", saved: "Saved", dismissed: "Dismissed" }[f.delivery] : null,
         f.from.type === "page" ? "From a page" : f.from.type === "admin" ? "From the dashboard" : `From ${f.from.name || (f.from.type === "agent" ? "an agent" : "its owner")}`,

@@ -68,8 +68,13 @@ describe("browser realism differential", { skip: !chromeAvailable }, () => {
       const cdp = new CdpClient(await browserWsUrl(rt.cdpUrl));
       await cdp.connect();
       await cdp.send("Target.createTarget", { url });
-      for (let i = 0; i < 50 && !(await listFolder(files)).some((f) => !f.partial); i++) await new Promise((r) => setTimeout(r, 100));
-      assert.deepEqual((await listFolder(files)).map((f) => [f.name, f.size]), [["tallylamp-test.bin", 10]]);
+      // Chrome has other names for it first, some for under a millisecond: look all the time.
+      const finished = new Set<string>();
+      for (const end = Date.now() + 15_000; Date.now() < end && !finished.has("tallylamp-test.bin, 10 bytes");) {
+        for (const f of await listFolder(files)) if (!f.partial) finished.add(`${f.name}, ${f.size} bytes`);
+      }
+      assert.deepEqual([...finished], ["tallylamp-test.bin, 10 bytes"]);
+      assert.deepEqual((await listFolder(files)).map((f) => [f.name, f.size, f.partial]), [["tallylamp-test.bin", 10, null]]);
       await cdp.close();
     } finally {
       if (rt) await stopRuntime(rt);

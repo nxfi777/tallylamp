@@ -99,6 +99,8 @@ describe("files in and out of a hosted browser", () => {
     for (const [given, kept] of [
       ["../../etc/passwd", "passwd"], ["C:\\Users\\me\\tax 2026.pdf", "tax 2026.pdf"], ["report\u202Efdp.exe", "reportfdp.exe"],
       ["a\nb\0.txt", "ab.txt"], ["film.mp4.crdownload", "film.mp4"], ["", "file"], ["..", "file"], ["/", "file"], [undefined, "file"], [".env", ".env"], ["日本語.pdf", "日本語.pdf"],
+      // Under these it would be taken for one Chrome has not finished.
+      ["sheet.ods.crswap.crdownload", "sheet.ods"], [".com.google.Chrome.a1B2c3", "com.google.Chrome.a1B2c3"],
     ] as const) assert.equal(cleanName(given), kept);
     const long = cleanName(`${"é".repeat(400)}.pdf`);
     assert.ok(long.endsWith("é.pdf") && Buffer.byteLength(long) <= 200, long);
@@ -127,6 +129,36 @@ describe("files in and out of a hosted browser", () => {
     for (const name of ["hosts", "a folder", "nothing", "..%2f..%2ftallylamp.sqlite"]) {
       assert.equal((await api("admin", "GET", `/${name}/content`)).status, 404, name);
     }
+  });
+
+  it("never takes a file Chrome is still working on for a finished one", async () => {
+    const now = Date.now();
+    const listed = async () => (await list()).map((f) => [f.id, f.name, f.size, f.partial]);
+    // What a download starts as, and stays while somebody is asked where to save it.
+    downloaded(".com.google.Chrome.a1B2c3", "all of it", now);
+    // The name it is about to get, dated ahead so that it is still new on a slow machine.
+    downloaded("report.pdf", "", now + 60_000);
+    const started = [".com.google.Chrome.a1B2c3", "Unconfirmed a1B2c3", 9, "downloading"];
+    assert.deepEqual(await listed(), [started]);
+    assert.equal((await api("admin", "POST", "/.com.google.Chrome.a1B2c3/link")).body.error!.message, "Unconfirmed a1B2c3 is still downloading");
+
+    // A page writing a file by itself: a new one, and one that is whole until the page is done.
+    downloaded("export.csv", "", now - 60_000);
+    downloaded("export.csv.crswap", "half", now - 1000);
+    downloaded("notes.txt", "as it was", now - 60_000);
+    downloaded("notes.txt.crswap", "as it w", now - 2000);
+    // Empty because it is, and what a Chrome that was killed has left.
+    downloaded("empty.txt", "", now - 70_000);
+    downloaded(".org.chromium.Chromium.Zz9x8Y", "some", now - 3_600_000);
+    assert.deepEqual(await listed(), [
+      started, ["export.csv.crswap", "export.csv", 4, "downloading"], ["notes.txt.crswap", "notes.txt", 7, "downloading"],
+      ["notes.txt", "notes.txt", 9, undefined], ["empty.txt", "empty.txt", 0, undefined],
+      [".org.chromium.Chromium.Zz9x8Y", "Unconfirmed Zz9x8Y", 4, "unfinished"],
+    ]);
+    assert.equal((await api("admin", "POST", "/export.csv/link")).body.error!.message, "export.csv is still downloading");
+    assert.equal(await (await get(`${ctx.url}/api/v1/browsers/${row.id}/files/notes.txt/content`, as("admin"))).text(), "as it was");
+    assert.equal((await api("admin", "DELETE", "/.org.chromium.Chromium.Zz9x8Y")).status, 200);
+    assert.equal(existsSync(path.join(downloadDir(row.id), ".org.chromium.Chromium.Zz9x8Y")), false);
   });
 
   it("takes a file in parts, from any origin, and carries on after a break", async () => {

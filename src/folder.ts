@@ -1,4 +1,4 @@
-import { constants, createWriteStream } from "node:fs";
+import { constants, createWriteStream, type Stats } from "node:fs";
 import { copyFile, link, lstat, mkdir, readdir, rename, rm, stat, statfs, truncate, unlink } from "node:fs/promises";
 import path from "node:path";
 import { Transform, type Readable } from "node:stream";
@@ -27,12 +27,37 @@ export type FolderFile = {
   partial: "downloading" | "unfinished" | null;
 };
 
-/** A download Chrome has not finished. It is called "Unconfirmed 1234" until it has, or by its own name. */
-const CHROME_PARTIAL = ".crdownload";
+/**
+ * What Chrome calls a file it has not finished. A download starts as ".com.google.Chrome.a1B2c3",
+ * and stays that for as long as somebody is being asked where to save it. Then it is "Unconfirmed
+ * 1234.crdownload", or its own name with that ending. What a page writes to a file by itself goes
+ * into "name.crswap" first.
+ */
+const CHROME_STARTED = /^\.(?:com|org)(?:\.[\w-]+){2,}\.([A-Za-z0-9]{6})$/;
+const CHROME_PARTIAL = /\.(?:crdownload|crswap)$/;
 /** With nothing written for this long it is not on its way any more. */
 const STALLED_MS = 120_000;
+/** How long a new empty file is taken for one that only holds a name. Chrome needs about a millisecond. */
+const HELD_MS = 1_000;
 const wholeSecond = (ms: number): number => Math.floor(ms / 1000) * 1000;
 const NAME_MAX_BYTES = 200;
+
+/** What to call a file Chrome has not finished, or null for one that is all there. */
+function unfinished(name: string): string | null {
+  const started = CHROME_STARTED.exec(name);
+  if (started) return `Unconfirmed ${started[1]}`;
+  return CHROME_PARTIAL.test(name) ? name.replace(CHROME_PARTIAL, "") : null;
+}
+
+/** What the unfinished files among these are called, as far as Chrome says. */
+const onTheirWay = (names: string[]): Set<string> => new Set(names.map(unfinished).filter((name) => name !== null));
+
+/**
+ * Whether an empty file only holds the name for one of those. Chrome makes one just before a
+ * download gets its name, and keeps one for as long as a page is writing the file.
+ */
+const holdsName = (name: string, st: Stats, due: Set<string>): boolean =>
+  st.size === 0 && (due.has(name) || (due.size > 0 && Date.now() - st.mtimeMs < HELD_MS));
 
 /**
  * A file name somebody else chose, made safe to use as one here. Direction overrides go because
@@ -41,13 +66,14 @@ const NAME_MAX_BYTES = 200;
 export function cleanName(raw: unknown): string {
   let name = (typeof raw === "string" ? raw : "").normalize("NFC").split(/[/\\]/).pop()!
     .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
-  // Chrome's own mark for a file it has not finished. One sent under that name would never be ready.
-  while (name.toLowerCase().endsWith(CHROME_PARTIAL)) name = name.slice(0, -CHROME_PARTIAL.length).trim();
+  // One sent under a name that says Chrome has not finished it would never be ready.
+  while (CHROME_PARTIAL.test(name)) name = name.replace(CHROME_PARTIAL, "").trim();
   if (!name || name === "." || name === "..") return "file";
   const ext = path.extname(name).slice(0, 24);
   let stem = name.slice(0, name.length - path.extname(name).length);
   while (Buffer.byteLength(stem + ext) > NAME_MAX_BYTES) stem = [...stem].slice(0, -1).join("");
-  return (stem + ext) || "file";
+  name = (stem + ext) || "file";
+  return CHROME_STARTED.test(name) ? name.slice(1) : name;
 }
 
 /** The path of a file directly inside the folder. Never anything else, whatever it is called. */
@@ -64,21 +90,20 @@ export async function listFolder(dir: string): Promise<FolderFile[]> {
     if (e.code === "ENOENT") return [];
     throw e;
   });
-  const names = new Set(entries.map((e) => e.name));
+  const due = onTheirWay(entries.map((e) => e.name));
   const found = await Promise.all(entries.map(async (e): Promise<{ file: FolderFile; at: number } | null> => {
-    // Chrome can hold the final name with an empty file while the download runs beside it.
-    if (!e.isFile() || names.has(e.name + CHROME_PARTIAL)) return null;
+    if (!e.isFile()) return null;
     const file = path.join(dir, e.name);
     const st = await lstat(file).catch(() => null); // gone between the two calls
-    if (!st) return null;
-    const whole = !e.name.endsWith(CHROME_PARTIAL);
+    const shown = unfinished(e.name);
+    if (!st || (shown === null && holdsName(e.name, st, due))) return null;
     return {
       file: {
-        name: whole ? e.name : e.name.slice(0, -CHROME_PARTIAL.length),
+        name: shown ?? e.name,
         size: st.size,
         mtime: wholeSecond(st.mtimeMs),
         path: file,
-        partial: whole ? null : Date.now() - st.mtimeMs < STALLED_MS ? "downloading" : "unfinished",
+        partial: shown === null ? null : Date.now() - st.mtimeMs < STALLED_MS ? "downloading" : "unfinished",
       },
       at: st.mtimeMs,
     };
@@ -129,12 +154,13 @@ async function placeAs(dir: string, name: string, from: string): Promise<FolderF
  */
 export async function mergeFolder(from: string, dir: string): Promise<void> {
   const entries = await readdir(from, { withFileTypes: true });
-  const names = new Set(entries.map((e) => e.name));
+  const due = onTheirWay(entries.map((e) => e.name));
   await mkdir(dir, { recursive: true });
   for (const e of entries) {
-    if (e.name.endsWith(CHROME_PARTIAL) || names.has(e.name + CHROME_PARTIAL)) continue;
-    if (e.isFile()) await placeAs(dir, e.name, path.join(from, e.name));
-    else if (!(await lstat(path.join(dir, e.name)).catch(() => null))) await rename(path.join(from, e.name), path.join(dir, e.name));
+    const file = path.join(from, e.name);
+    if (unfinished(e.name) !== null || (e.isFile() && holdsName(e.name, await lstat(file), due))) continue;
+    if (e.isFile()) await placeAs(dir, e.name, file);
+    else if (!(await lstat(path.join(dir, e.name)).catch(() => null))) await rename(file, path.join(dir, e.name));
   }
 }
 
