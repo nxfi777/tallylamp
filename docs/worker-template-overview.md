@@ -62,8 +62,8 @@ internet.
 ## Dependencies for Tallylamp Worker
 
 A running Tallylamp in the same Railway project, on the release this template
-installs, currently 0.12.5. A worker that tries to join a different release
-refuses to start and names both versions.
+installs, currently 0.17.0. If yours is older, upgrade it first: a worker that
+tries to join a different release refuses to start and names both versions.
 
 ### Deployment Dependencies
 
@@ -86,10 +86,10 @@ address from Railway.
 ## What works on a worker
 
 Everything a browser does on your Tallylamp: Full browser and extensions, agent
-control of Chrome's own windows, tunnels to your machine, file uploads from an
-agent, the live view, takeover, guest links and per-browser proxies. The one
-exception is saved profiles, which your Tallylamp keeps. A browser on a worker
-cannot be saved as one until it is moved back.
+control of Chrome's own windows, tunnels to your machine, files in and out, the
+live view, takeover, guest links and per-browser proxies. The one exception is
+saved profiles, which your Tallylamp keeps. A browser on a worker cannot be
+saved as one until it is moved back.
 
 Room held for a pinned browser is per host too. On a worker, a start is checked
 against that worker's own limit, and nothing is stopped to make room for it.

@@ -35,15 +35,16 @@ password. You choose when to upgrade the application.
 ## Common Use Cases
 
 - Keep a browser profile ready for an agent's recurring tasks.
-- Take control to sign in, then let the agent continue.
+- Take control to sign in, from your phone too, then let the agent continue.
 - Let a colleague clear a 2FA prompt in one browser.
-- Watch a browser live to see what the agent is doing.
-- Test pages with different user agents, mobile or desktop viewports, touch
-  input, and locations through MCP's `emulate` tool.
+- Get a browser's downloads, give it files to upload, and
+  [share one with a link](https://github.com/nxfi777/tallylamp/blob/main/docs/files.md).
+- Put several agents to work in one browser, each in its own tab.
+- Let an agent use an Android phone or emulator connected to your computer.
+- Test pages as another device or location with MCP's `emulate` tool.
 - Give one browser its own HTTP or HTTPS proxy without changing the others.
-- Finish an OAuth flow whose redirect URI is `http://localhost:PORT/…`, through
-  a short-lived loopback tunnel to one private address on your machine. Agents
-  need a scope they do not get by default.
+- Finish an OAuth flow that redirects to `http://localhost:PORT/…`, through a
+  tunnel to your machine.
 - Install a Chrome extension in Full browser, and let an agent debug it.
 - Share a tab from your own Chrome, logins included, with your agent.
 - Let an agent see one of your browsers, read only, once you approve.
@@ -52,7 +53,7 @@ password. You choose when to upgrade the application.
 
 The public Linux amd64 image includes Node.js 22, Google Chrome, Xvfb, ffmpeg,
 and xdotool.
-SQLite runs in the same container; there is no separate database service to set up.
+SQLite runs in the same container, so there is no database to set up.
 
 ### Deployment Dependencies
 
@@ -149,10 +150,10 @@ from your connection, never falling back to Railway's. See the
 
 ## Updates are your choice
 
-The current release is `ghcr.io/nxfi777/tallylamp:0.12.5`. Pin this digest:
+The current release is `ghcr.io/nxfi777/tallylamp:0.17.0`. Pin this digest:
 
 ```text
-ghcr.io/nxfi777/tallylamp@sha256:0f276a5f79eeedd0ce36f353061f03f23252feb6b190ef8904341c6e760813b7
+ghcr.io/nxfi777/tallylamp@sha256:7982bc595ba21da05174c720490ebac04d9c65c9652481eb8769e384fdbc368a
 ```
 
 Automatic image updates are disabled. Neither a source push nor a new release
@@ -199,7 +200,6 @@ Tallylamp does not bypass CAPTCHAs or guarantee that sites will accept automatio
 - [Source code and setup](https://github.com/nxfi777/tallylamp)
 - [Browser realism and emulation limits](https://github.com/nxfi777/tallylamp/blob/main/docs/browser-realism.md)
 - [Railway configuration](https://github.com/nxfi777/tallylamp/blob/main/docs/railway.md)
-- [Per-browser proxy setup](https://github.com/nxfi777/tallylamp/blob/main/docs/proxies.md)
 - [Linked browsers](https://github.com/nxfi777/tallylamp/blob/main/docs/linked-browsers.md)
 - [Security model](https://github.com/nxfi777/tallylamp/blob/main/docs/security.md)
 - [MCP compatibility](https://github.com/nxfi777/tallylamp/blob/main/docs/mcp-compatibility.md)

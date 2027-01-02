@@ -6,7 +6,7 @@ The volume keeps browser profiles and the database across redeploys.
 
 ## Deploy and connect
 
-1. Create an image service using `ghcr.io/nxfi777/tallylamp:0.12.5` and pin the
+1. Create an image service using `ghcr.io/nxfi777/tallylamp:0.17.0` and pin the
    [release digest](#releasing-and-upgrading). The published Railway template
    pins the same digest, supplies these settings, and leaves automatic image
    updates disabled.
@@ -280,32 +280,48 @@ release: a worker and the instance it joins must run the same release.
 
 ## Releasing and upgrading
 
-The current release is [0.12.5](https://github.com/nxfi777/tallylamp/releases/tag/v0.12.5)
+The current release is [0.17.0](https://github.com/nxfi777/tallylamp/releases/tag/v0.17.0)
 for Linux amd64. To pin the tested artifact, use this image reference:
 
 ```text
-ghcr.io/nxfi777/tallylamp@sha256:0f276a5f79eeedd0ce36f353061f03f23252feb6b190ef8904341c6e760813b7
+ghcr.io/nxfi777/tallylamp@sha256:7982bc595ba21da05174c720490ebac04d9c65c9652481eb8769e384fdbc368a
 ```
 
-The [0.12.5 release workflow](https://github.com/nxfi777/tallylamp/actions/runs/43791123940)
+The [0.17.0 release workflow](https://github.com/nxfi777/tallylamp/actions/runs/53284842753)
 passed application tests, headed Chrome tests, and running-container checks
 before publishing the same artifact, then attached `tallylamp-link.zip`, the
 linked-browser extension, to the release. Anonymous registry access, the manifest
 digest, the version and source-revision labels, and the zip's manifest version
 were verified afterward. The image's source revision is
-`b6eb1554a75937ed06b6c2e68ee03e92b97ce43e`.
+`4d54ae80691daace9e27942b525c2c4ef0ffc325`.
 
-The Railway template pins the `0.12.5` digest for new installations, and the
+The Railway template pins the `0.17.0` digest for new installations, and the
 [Tallylamp Worker](https://railway.com/deploy/tallylamp-worker) template pins
 the same one. Each template's published configuration was read back after the
 update, and only the image had changed. Existing deployments keep their
-selected image. Version 0.12.5 changes no tables and adds no settings. Version 0.12.4
+selected image.
+
+Both templates went from 0.12.5 straight to 0.17.0. In between, 0.13.0 added four
+tables for Android devices, and 0.15.0 added three for files and four optional
+`TALLYLAMP_S3_*` variables. The other releases changed neither. Older releases ignore
+the new tables, so you can roll back; links to shared files then stop working.
+
+Before that update, the published 0.17.0 image was started in Docker with both templates'
+settings and empty volumes: the worker joined, and on each host Chrome opened a page, saved
+a download and uploaded a file. A 0.12.5 install with a worker was then moved to 0.17.0 and
+back on the same volumes. Each time it kept its agent token, its saved profile and the
+logins in its browsers.
+
+Version 0.12.5 changes no tables and adds no settings. Version 0.12.4
 added a nullable `browsers.starred_at` column, which older releases ignore, so rolling
 back below it only forgets which browsers were starred.
 Versions 0.12.1 to 0.12.3 change no tables and add no settings.
 Version 0.12.0 added a `gateways` table and a `browsers.gateway_id` column. Before rolling
 back below 0.12.0, switch every browser off its gateway: older releases ignore the
 column and would start those browsers on the host's own address.
+
+After the 0.17.0 deploy, production's main instance served the new dashboard
+files byte for byte, and both of its workers reported 0.17.0.
 
 After the 0.12.5 deploy, production's main instance served the new dashboard
 files byte for byte, both linked browsers reconnected within 20 seconds of the
@@ -396,8 +412,18 @@ notes on gateways and viewer mouse input](release-0.12.0.md), [0.12.1 notes
 on holding less memory when nothing is running](release-0.12.1.md), [0.12.2
 notes on the redesigned dashboard](release-0.12.2.md), [0.12.3 notes on
 readable buttons under the pointer](release-0.12.3.md), [0.12.4 notes on
-starred browsers](release-0.12.4.md), and [0.12.5 notes on linked browsers
-that are never stopped for being idle](release-0.12.5.md).
+starred browsers](release-0.12.4.md), [0.12.5 notes on linked browsers
+that are never stopped for being idle](release-0.12.5.md), [0.13.0 notes on
+Android devices](release-0.13.0.md), [0.13.1 notes on typing and scrolling on an
+Android screen](release-0.13.1.md), [0.13.2 notes on faster desktop
+screenshots](release-0.13.2.md), [0.13.3 notes on the desktop
+stream](release-0.13.3.md), [0.13.4 notes on sharing a picture to an Android
+app](release-0.13.4.md), [0.13.5 notes on pages that draw
+faster](release-0.13.5.md), [0.14.0 notes on several agents in one
+browser](release-0.14.0.md), [0.14.1 notes on one token being one
+agent](release-0.14.1.md), [0.15.0 notes on files](release-0.15.0.md), [0.16.0
+notes on dragging](release-0.16.0.md), and [0.17.0 notes on control from a
+phone](release-0.17.0.md).
 
 The template's image change was applied through its dashboard change-set API,
 then verified through the public API. `railway templates publish` updates listing
